@@ -4,6 +4,14 @@ Static x86-32 / x87 / SSE to WebAssembly recompiler and browser runtime for **Ma
 
 The game's 10 original PE binaries (`mafia2.exe`, six APEX modules, `PhysXCore.dll`, `PhysXLoader.dll`, `NxCooking.dll`) are loaded into one flat 32-bit guest address space and lifted function by function to WebAssembly by `tools/recomp/x2w_rs`. There is no CPU emulator and no interpreter: the page runs the original program's own code, against a C reimplementation of the Windows, Direct3D 9, DirectSound and XInput surface it calls.
 
+![Mafia II in a Chrome tab at mafia2.cc: a warehouse yard on fire, with the page's status bar reading 60.1 fps at 1920x1080](docs/img/browser-warehouse-fire.webp)
+
+*The live site in a Chrome tab. The bar at the bottom is the page's own: 60.1 fps at 1920x1080 on Apple silicon.*
+
+| Driving through Chinatown (local build) | Empire Bay in the snow (local build) |
+|---|---|
+| ![Driving a convertible through Chinatown, in a Chrome tab](docs/img/browser-chinatown-drive.webp) | ![Night traffic in the snow, in a Chrome tab](docs/img/browser-snow-drive.webp) |
+
 ![Vito in a burning office in Chinatown, running in a browser tab](docs/img/vito-office.webp)
 
 ## How the pipeline fits together
