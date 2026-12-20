@@ -1,0 +1,130 @@
+{
+  "target": "gog",
+  "heap_lo": "0x11000000",
+  "plugins": [
+    "apex_clothing.dll",
+    "apex_destructible.dll",
+    "apex_emitter.dll",
+    "apex_iofx.dll",
+    "apex_particles.dll",
+    "nxcooking.dll",
+    "physxcore.dll"
+  ],
+  "init_order": [
+    "apex_release.dll",
+    "physxloader.dll",
+    "mafia2.exe"
+  ],
+  "images": {
+    "mafia2.exe": {
+      "file": "mafia2.exe",
+      "image": "build/gog/img/mafia2.exe",
+      "base": "0x400000",
+      "size": "0x195d000",
+      "entry": "0xe75b0d",
+      "dll": false,
+      "imports_guest": 7,
+      "imports_host": 335,
+      "relocated": false
+    },
+    "physxcore.dll": {
+      "file": "PhysXCore.dll",
+      "image": "build/gog/img/PhysXCore.dll",
+      "base": "0x10000000",
+      "size": "0x2f8000",
+      "entry": "0x101e3584",
+      "dll": true,
+      "imports_guest": 0,
+      "imports_host": 138,
+      "relocated": false
+    },
+    "physxloader.dll": {
+      "file": "PhysXLoader.dll",
+      "image": "build/gog/img/PhysXLoader.dll",
+      "base": "0x10400000",
+      "size": "0x12000",
+      "entry": "0x10401c0a",
+      "dll": true,
+      "imports_guest": 0,
+      "imports_host": 75,
+      "relocated": true
+    },
+    "nxcooking.dll": {
+      "file": "NxCooking.dll",
+      "image": "build/gog/img/NxCooking.dll",
+      "base": "0x10500000",
+      "size": "0x5d000",
+      "entry": "0x10531ff0",
+      "dll": true,
+      "imports_guest": 0,
+      "imports_host": 86,
+      "relocated": true
+    },
+    "apex_release.dll": {
+      "file": "APEX_release.dll",
+      "image": "build/gog/img/APEX_release.dll",
+      "base": "0x10600000",
+      "size": "0x8a000",
+      "entry": "0x1063049b",
+      "dll": true,
+      "imports_guest": 0,
+      "imports_host": 104,
+      "relocated": true
+    },
+    "apex_clothing.dll": {
+      "file": "APEX_Clothing.dll",
+      "image": "build/gog/img/APEX_Clothing.dll",
+      "base": "0x10700000",
+      "size": "0xc6000",
+      "entry": "0x1072b7e3",
+      "dll": true,
+      "imports_guest": 3,
+      "imports_host": 91,
+      "relocated": true
+    },
+    "apex_destructible.dll": {
+      "file": "APEX_Destructible.dll",
+      "image": "build/gog/img/APEX_Destructible.dll",
+      "base": "0x10800000",
+      "size": "0xc9000",
+      "entry": "0x1084c860",
+      "dll": true,
+      "imports_guest": 3,
+      "imports_host": 91,
+      "relocated": true
+    },
+    "apex_emitter.dll": {
+      "file": "APEX_Emitter.dll",
+      "image": "build/gog/img/APEX_Emitter.dll",
+      "base": "0x10900000",
+      "size": "0x90000",
+      "entry": "0x1092f467",
+      "dll": true,
+      "imports_guest": 3,
+      "imports_host": 93,
+      "relocated": true
+    },
+    "apex_iofx.dll": {
+      "file": "APEX_IOFX.dll",
+      "image": "build/gog/img/APEX_IOFX.dll",
+      "base": "0x10a00000",
+      "size": "0x88000",
+      "entry": "0x10a2a5b9",
+      "dll": true,
+      "imports_guest": 3,
+      "imports_host": 93,
+      "relocated": true
+    },
+    "apex_particles.dll": {
+      "file": "APEX_Particles.dll",
+      "image": "build/gog/img/APEX_Particles.dll",
+      "base": "0x10b00000",
+      "size": "0x5f000",
+      "entry": "0x10b16adc",
+      "dll": true,
+      "imports_guest": 3,
+      "imports_host": 93,
+      "relocated": true
+    }
+  }
+}

@@ -1,0 +1,43 @@
+# What the public snapshot holds: one git pathspec per line (tools/public/snapshot.sh passes them to `git archive HEAD`).
+# Everything else stays private. A line starting with '!' removes paths after the archive is unpacked.
+host
+web
+tools/recomp
+tools/ship.sh
+tools/setup.sh
+tools/serve_demo.py
+tools/boot_pack.py
+tools/fast_test.mjs
+tools/share.sh
+tools/dis.py
+tools/probes
+tools/sota
+tools/snap/quickload_probe.mjs
+tools/snap/heap_probe.mjs
+tools/snap/roundtrip_ab.mjs
+tools/snap/pipe_test.mjs
+tools/site/loading_assets.py
+tools/site/worker.js
+tools/audio/bink_pack.py
+tools/public
+census/fn/gog
+census/x87sig_baseline.tsv
+# side experiments of the lifter that the build does not run
+!tools/recomp/boot_spike.py
+!tools/recomp/verify_unicorn.py
+!tools/recomp/split_live.py
+!tools/recomp/test_fast_crt.py
+!tools/recomp/test_sse_unicorn.py
+!tools/recomp/x2w_rs/benches
+docs/img
+!web/plan
+!web/check.mjs
+tools/m2env.py
+tools/m2env.sh
+tools/m2env.mjs
+tools/setup_images.py
+tools/lib/provenance.mjs
+tools/site/gui_extract.py
+tools/boot.req
+!tools/sota/ground_truth.sh
+!tools/sota/probe.sh

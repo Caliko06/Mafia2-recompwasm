@@ -1,0 +1,14 @@
+# APEX_release.dll entries the static census does not list, found at run time. tools/recomp/lift_late.py
+# address	kind	evidence
+1064cbbb	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+10656cfc	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+106583c4	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+1065848b	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+1065853e	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+10658553	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+10658573	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+106585fd	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+10658663	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+10658815	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+10659212	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+106595c7	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)

@@ -1,0 +1,214 @@
+// mafia2.cc: the public game from the R2 bucket "mafia2" (program, guest images, game data, movies and PhysX).
+// Adds the headers SharedArrayBuffer needs and passes Range reads through to R2 (the game streams /game and /movies).
+// Published by tools/publish.py.
+//
+// Release cohorts (tools/site/canary.py; vars in wrangler.toml): STABLE is the build at the bucket root and the rollback,
+// CANARY a build uploaded under b/<CANARY>/ (publish.py --canary). Every visitor keeps one number m2r in 0..99 (cookie,
+// 1 year); each page load runs the canary when m2r < CANARY_PCT, so raising the percentage only moves visitors toward the
+// canary and 0 sends every new page load to STABLE. index.html pins the choice for that page in m2b (session cookie) and
+// the program (index.html, root *.js, out/*) follows m2b, so a running page never mixes builds. Game data, img, movies, ui,
+// the listing and the boot pack are shared. A tester's m2r=-1 runs the canary even at 0 %.
+// Both cohorts get the same anonymous session beacon (BEACON below, injected into index.html) posting to /t, stored in
+// the private bucket mafia2-telemetry by day; no address and no id that outlives the page are kept.
+const PROGRAM = p => p === 'index.html' || p.startsWith('out/') || /^[^/]+\.js$/.test(p);
+const cookie = (req, name) => (new RegExp(`(?:^|;\\s*)${name}=([\\w.-]+)`).exec(req.headers.get('cookie') || '') || [])[1];
+function cohort(req, env, path) {
+  const canary = env.CANARY || '';
+  if (path !== 'index.html') return cookie(req, 'm2b') === canary && canary ? canary : env.STABLE;
+  let r = Number(cookie(req, 'm2r')), set = [];
+  if (!Number.isInteger(r) || r < -1 || r > 99) { r = Math.floor(Math.random() * 100); set.push(`m2r=${r}; Path=/; Max-Age=31536000; Secure; SameSite=Lax`); }
+  const c = canary && r < Number(env.CANARY_PCT || 0) ? canary : env.STABLE;   // m2r=-1 < 0 %
+  set.push(`m2b=${c}; Path=/; Secure; SameSite=Lax`);
+  return { c, set, tester: r === -1 };
+}
+const BEACON = `(() => { try {
+  const q = new URL(document.currentScript.src).searchParams, b = q.get('b') || '', tst = q.has('t') ? 1 : 0, sid = crypto.randomUUID().slice(0, 12), ua = navigator.userAgent;
+  const os = /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /CrOS/.test(ua) ? 'ChromeOS' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : 'other';
+  const br = /Edg\\//.test(ua) ? 'Edge' : /Firefox\\//.test(ua) ? 'Firefox' : /Chrome\\//.test(ua) ? 'Chrome' : /Safari\\//.test(ua) ? 'Safari' : 'other';
+  const now = () => Math.round(performance.now());
+  let run = 0, ended = false, lastT = 0, s = {}, acc = { win: 0, low30: 0, frz: 0 }, gpu = '';
+  const send = (ev, x) => { try { navigator.sendBeacon('/t', JSON.stringify({ format: 'm2-session-1', b, sid, ev, t: now(), tst, os, br,
+    mem: navigator.deviceMemory || 0, cpu: navigator.hardwareConcurrency || 0, dpr: devicePixelRatio, gpu, ...x })); } catch {} };
+  const sample = async () => { try {
+    const d = await window.rnReportData(); gpu = (d.gpu && d.gpu.adapter || gpu).slice(0, 60);
+    for (const r of d.telem || []) if (r[0] > lastT) { lastT = r[0]; if (run && r[0] > run + 5000) { acc.win++; if (r[1] < 30) acc.low30++; if (r[1] < 5) acc.frz++; } }
+    const h = d.host || {}, p = d.pace || {}, a = d.audio || {};
+    s = { ...acc, heap: h.heap_mib || 0, read_ms: Math.round(h.read_ms || 0), reads: h.reads || 0, saves: h.saves || 0, save_ms: Math.round(h.save_ms || 0),
+      silence: a.silence || 0, p50: p.p50 || 0, p99: p.p99 || 0, max: p.max || 0, res: d.canvas ? d.canvas.w + 'x' + d.canvas.h : '',
+      save_err: (d.log || []).filter(l => /save/i.test(l) && /fail|error|refus/i.test(l)).length };
+  } catch {} };
+  send('open', {});
+  const tick = setInterval(() => {
+    const st = document.querySelector('#status'), card = document.querySelector('#card');
+    if (!run && card && card.dataset.state === 'gone') { run = now(); send('run', { load_ms: run }); }
+    if (st && st.dataset.state === 'stop' && st.textContent === 'HALT' && !ended) {
+      ended = true; clearInterval(tick);
+      const line = [...(document.querySelector('#log') || { childNodes: [] }).childNodes].reverse().find(n => /^Stopped/.test(n.textContent));
+      sample().then(() => send('stop', { ...s, reason: (line ? line.textContent : document.querySelector('#errCode')?.textContent || '').slice(0, 120) }));
+    }
+  }, 1000);
+  // s stays at most 30 s old (one rnReportData, ~4 ms on the page thread), so a closing tab sends it without awaiting
+  let n = 0;
+  setInterval(() => { if (run && !ended) sample().then(() => { if (++n % 20 === 0) send('beat', s); }); }, 30000);
+  addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && run && !ended) send('end', s); });
+  addEventListener('pagehide', () => { if (!ended) send('end', run ? s : { left: 1 }); });
+} catch {} })();`;
+export default {
+  async fetch(req, env, ctx) {
+    const base = new Headers({
+      'Cross-Origin-Opener-Policy': 'same-origin',
+      'Cross-Origin-Embedder-Policy': 'require-corp',
+      'Cross-Origin-Resource-Policy': 'same-origin',
+      'Accept-Ranges': 'bytes',
+    });
+    let path;
+    try { path = decodeURIComponent(new URL(req.url).pathname.slice(1)) || 'index.html'; }
+    catch { return new Response('bad path', { status: 400, headers: base }); }
+    if (path === 't' && req.method === 'POST') return telemetry(req, env);
+    if (req.method !== 'GET' && req.method !== 'HEAD') return new Response('method not allowed', { status: 405, headers: base });
+    // Crawlers: one page. The share picture (og/) is read from other sites, so it alone is not same-origin.
+    if (path === 'robots.txt' || path === 'sitemap.xml') {
+      base.set('Content-Type', path === 'robots.txt' ? 'text/plain; charset=utf-8' : 'application/xml; charset=utf-8'); base.set('Cache-Control', 'public, max-age=86400');
+      const body = path === 'robots.txt' ? 'User-agent: *\nAllow: /$\nAllow: /og/\nDisallow: /\nSitemap: https://mafia2.cc/sitemap.xml\n'
+        : '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://mafia2.cc/</loc></url></urlset>\n';
+      return new Response(req.method === 'HEAD' ? null : body, { headers: base });
+    }
+    if (path.startsWith('og/')) base.set('Cross-Origin-Resource-Policy', 'cross-origin');
+    if (path === '__m2b.js') {
+      base.set('Content-Type', 'text/javascript'); base.set('Cache-Control', 'no-cache');
+      return new Response(req.method === 'HEAD' ? null : BEACON, { headers: base });
+    }
+    if (PROGRAM(path)) {
+      const k = cohort(req, env, path);
+      if (path === 'index.html') return page(req, env, k, base);
+      if (k !== env.STABLE) path = `b/${k}/${path}`;
+    }
+    const rangeHeader = req.headers.get('range');
+    let range = null;
+    if (rangeHeader) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
+      if (!m) return new Response(null, { status: 416, headers: base });
+      const offset = Number(m[1]);
+      range = m[2] === '' ? { offset } : { offset, length: Number(m[2]) - offset + 1 };
+      if (range.length !== undefined && range.length <= 0) return new Response(null, { status: 416, headers: base });
+    }
+    const headers = base;
+    if (req.method === 'HEAD') {
+      const obj = await env.SITE.head(path);
+      if (!obj) return new Response('not found', { status: 404, headers });
+      obj.writeHttpMetadata(headers);
+      headers.set('ETag', obj.httpEtag);
+      if (!headers.has('Cache-Control')) headers.set('Cache-Control', 'no-cache');
+      headers.set('Content-Length', String(obj.size));
+      return new Response(null, { status: 200, headers });
+    }
+    // Edge-cache immutable game/movie/img Range reads in Cloudflare caches.default (cuts R2 origin ~230ms TTFB -> ~20ms POP hit).
+    const isImmutable = path.startsWith('game/') || path.startsWith('movies/') || path.startsWith('img/');
+    const hasCond = req.headers.has('if-none-match') || req.headers.has('if-modified-since');
+    const canEdgeCache = isImmutable && !hasCond && (!range || (range.length !== undefined && range.length <= 24 * 1024 * 1024));
+    let cacheKey = null;
+    if (canEdgeCache) {
+      const rTag = range ? `${range.offset}-${range.length}` : 'full';
+      cacheKey = new Request(new URL(`/__r2c__/v1/${encodeURIComponent(path)}?r=${rTag}`, req.url).toString());
+      const hit = await caches.default.match(cacheKey);
+      if (hit) {
+        // Reconstruct the range response from our own metadata headers: Cache API may drop Content-Length
+        // on a streamed cached body, and a 200 carrying only a middle range would corrupt the guest read.
+        const off = Number(hit.headers.get('x-r2-off')), len = Number(hit.headers.get('x-r2-len'));
+        const total = Number(hit.headers.get('x-r2-total'));
+        const metaOk = Number.isFinite(off) && Number.isFinite(len) && Number.isFinite(total) &&
+          off >= 0 && len > 0 && off + len <= total && (!range || (off === range.offset && len === Math.min(range.length === undefined ? total - off : range.length, total - off)));
+        if (metaOk) {
+          const h = new Headers(base);
+          const ct = hit.headers.get('content-type');
+          const etag = hit.headers.get('etag');
+          if (ct) h.set('Content-Type', ct);
+          if (etag) h.set('ETag', etag);
+          h.set('Cache-Control', 'public, max-age=86400, immutable');
+          h.set('Content-Length', String(len));
+          let st = 200;
+          if (range) {
+            st = 206;
+            h.set('Content-Range', `bytes ${off}-${off + len - 1}/${total}`);
+          }
+          return new Response(hit.body, { status: st, headers: h });
+        }
+        await caches.default.delete(cacheKey).catch(() => {});
+      }
+    }
+    const opts = { onlyIf: req.headers };
+    if (range) opts.range = range;
+    let obj;
+    try { obj = await env.SITE.get(path, opts); }
+    catch { return new Response(null, { status: 416, headers }); }
+    if (!obj) return new Response('not found', { status: 404, headers });
+    obj.writeHttpMetadata(headers);
+    headers.set('ETag', obj.httpEtag);
+    if (!headers.has('Cache-Control')) headers.set('Cache-Control', isImmutable ? 'public, max-age=86400, immutable' : 'no-cache');
+    if (!obj.body) return new Response(null, { status: 304, headers });
+    let status = 200, length = obj.size;
+    if (range) {
+      const start = range.offset;
+      const len = range.length !== undefined ? Math.min(range.length, Math.max(0, obj.size - start)) : Math.max(0, obj.size - start);
+      status = 206;
+      length = len;
+      headers.set('Content-Range', `bytes ${start}-${start + len - 1}/${obj.size}`);
+    }
+    headers.set('Content-Length', String(length));
+    let outBody = obj.body;
+    if (cacheKey && length > 0 && length <= 24 * 1024 * 1024 && !headers.has('Content-Encoding') && typeof obj.body.tee === 'function') {
+      const [b1, b2] = obj.body.tee();
+      outBody = b1;
+      const ch = new Headers({
+        'Cache-Control': 'public, max-age=86400, immutable',
+        'Content-Length': String(length),
+        'X-R2-Off': String(range ? range.offset : 0),
+        'X-R2-Len': String(length),
+        'X-R2-Total': String(obj.size),
+      });
+      if (headers.has('Content-Type')) ch.set('Content-Type', headers.get('Content-Type'));
+      if (obj.httpEtag) ch.set('ETag', obj.httpEtag);
+      ctx.waitUntil(caches.default.put(cacheKey, new Response(b2, { status: 200, headers: ch })));
+    }
+    // The wasm is stored as brotli bytes: hand them on as they are.
+    return new Response(outBody, { status, headers, encodeBody: headers.has('Content-Encoding') ? 'manual' : 'automatic' });
+  },
+};
+
+// index.html of the visitor's cohort, never cached (the cohort is chosen per page load), with the session beacon.
+async function page(req, env, k, base) {
+  const obj = await env.SITE.get(k.c !== env.STABLE ? `b/${k.c}/index.html` : 'index.html');
+  if (!obj) return new Response('not found', { status: 404, headers: base });
+  base.set('Content-Type', 'text/html; charset=utf-8');
+  base.set('Cache-Control', 'no-store');
+  for (const c of k.set) base.append('Set-Cookie', c);
+  const res = new Response(req.method === 'HEAD' ? null : obj.body, { headers: base });
+  if (req.method === 'HEAD') return res;
+  // index.html has no <head>/<body> tags: append at the document end
+  return new HTMLRewriter().onDocument({ end(e) { e.append(`<script src="/__m2b.js?b=${k.c}${k.tester ? '&t=1' : ''}" defer></script>`, { html: true }); } }).transform(res);
+}
+
+// POST /t: one m2-session-1 beacon -> r2:mafia2-telemetry/<day>/<time>-<rand>.json. Only the listed fields are kept.
+async function telemetry(req, env) {
+  const body = await req.text();
+  if (body.length > 8192) return new Response(null, { status: 413 });
+  let j;
+  try { j = JSON.parse(body); } catch { return new Response(null, { status: 400 }); }
+  const day = new Date().toISOString(), name = `${day.slice(0, 10)}/${day.slice(11, 19).replace(/:/g, '')}-${crypto.randomUUID().slice(0, 8)}.json`;
+  // web/rum.js (mafia2-rum-1) -> r2:mafia2-telemetry/rum/<day>/...: numbers, booleans and words of at most 80 characters, 4 levels deep.
+  if (j && j.format === 'mafia2-rum-1' && ['min1', 'hidden', 'fail'].includes(j.ev)) {
+    const keep = (v, d) => typeof v === 'number' ? (Number.isFinite(v) ? v : 0) : typeof v === 'boolean' || v === null ? v : typeof v === 'string' ? v.slice(0, 80)
+      : d < 4 && Array.isArray(v) ? v.slice(0, 64).map(x => keep(x, d + 1))
+      : d < 4 && typeof v === 'object' ? Object.fromEntries(Object.entries(v).slice(0, 64).map(([k, x]) => [k.slice(0, 24), keep(x, d + 1)])) : null;
+    await env.TELEM.put('rum/' + name, JSON.stringify({ ...keep(j, 0), country: req.cf?.country || '' }) + '\n');
+    return new Response(null, { status: 204 });
+  }
+  if (body.length > 4096) return new Response(null, { status: 413 });
+  if (!j || j.format !== 'm2-session-1' || !['open', 'run', 'beat', 'end', 'stop'].includes(j.ev)) return new Response(null, { status: 400 });
+  const str = (v, n) => String(v ?? '').slice(0, n), num = v => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const out = { format: 'm2-session-1', b: str(j.b, 24), sid: str(j.sid, 16), ev: j.ev, t: num(j.t), os: str(j.os, 12), br: str(j.br, 12),
+    mem: num(j.mem), cpu: num(j.cpu), dpr: num(j.dpr), gpu: str(j.gpu, 60), country: req.cf?.country || '', reason: str(j.reason, 120), res: str(j.res, 12) };
+  for (const f of ['tst', 'load_ms', 'win', 'low30', 'frz', 'heap', 'read_ms', 'reads', 'saves', 'save_ms', 'save_err', 'silence', 'p50', 'p99', 'max', 'left']) out[f] = num(j[f]);
+  await env.TELEM.put(name, JSON.stringify(out) + '\n');
+  return new Response(null, { status: 204 });
+}

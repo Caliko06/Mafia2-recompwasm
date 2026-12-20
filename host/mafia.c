@@ -1,0 +1,1024 @@
+// The DLLs mafia2.exe and its PhysX/APEX DLLs import that Max Payne 2 never did: steam_api (the demo) and common.dll
+// (GOG's shim for the same 18 Steam exports), wtsapi32, userenv, xinput1_3, version, iphlpapi, cudart32_30_9 (Winsock:
+// host/net.c). Each entry does the
+// documented work of an offline PC (Steam running, no events; no controller) or fails the way Windows fails. Any import
+// not listed in a host table stays missing and halts on its first call with its name (host/dispatch.c call_host).
+#include "host.h"
+#include <stdlib.h>
+#include <ctype.h>
+#include <time.h>
+#include <strings.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#include <emscripten/threading.h>
+#endif
+
+// ---- statically linked CEG gate (tools/recomp/patches.py HOST_FUNCS 0x00445200) ----
+// ceglib's Steam IPC check: returns true (al = 1) and pops its return address like the original `ret`.
+int rn_ceg_ok(Ctx *c) {
+    static int logged;
+    if (!logged++) rn_log("ceg: 0x00445200 -> 1 (tools/recomp/patches.py HOST_FUNCS)");
+    c->r[EAX] = 1;
+    c->ret = ld(c, c->r[ESP], 4);
+    c->r[ESP] += 4;
+    return 1;
+}
+
+// ---- steam_api.dll: flat exports are cdecl (S_API ... __cdecl); interfaces are C++ objects (thiscall) ----
+// GOG's mafia2.exe imports the same 18 flat names from common.dll, GOG's Steam API shim (set equality with the 2010
+// demo's steam_api.dll imports, census/fn/gog/p6-common-host.md). The shim forwards them to Galaxy.dll, which is not
+// part of the 2010 game; the host answers both DLL names with these handlers, so the GOG layer never loads or lifts.
+// Each interface is a guest object whose vtable slots are host entries "ISteamX::<slot>". Only the slots the game calls are
+// implemented; any other slot halts with its interface and index, which names the next method to write.
+enum { S_USER, S_CLIENT, S_FRIENDS, S_APPS, S_UTILS, S_USERSTATS, S_REMOTESTORAGE, S_MATCHMAKING, S_MATCHMAKINGSERVERS,
+       S_NETWORKING, S_COUNT };
+static const char *const steam_iface[S_COUNT] = {"ISteamUser", "ISteamClient", "ISteamFriends", "ISteamApps", "ISteamUtils",
+    "ISteamUserStats", "ISteamRemoteStorage", "ISteamMatchmaking", "ISteamMatchmakingServers", "ISteamNetworking"};
+#define STEAM_SLOTS 64
+static uint32_t steam_obj[S_COUNT];
+static uint32_t steam_interface(int k) {
+    if (steam_obj[k]) return steam_obj[k];
+    uint32_t vt = guest_alloc(4 * STEAM_SLOTS), obj = guest_alloc(16);
+    Ctx *c = g_ctx;
+    for (int s = 0; s < STEAM_SLOTS; s++) {
+        char name[64];
+        snprintf(name, sizeof name, "%s::%d", steam_iface[k], s);
+        st(c, vt + 4 * s, host_addr_of("steam_api.dll", name), 4);
+    }
+    st(c, obj, vt, 4);
+    rn_log("steam: %s at %08x", steam_iface[k], obj);
+    return steam_obj[k] = obj;
+}
+static uint32_t SteamAPI_RestartAppIfNecessary_(Ctx *c) { rn_log("steam: RestartAppIfNecessary(%u) -> false", ARG(0)); return 0; }
+static uint32_t SteamAPI_Init_(Ctx *c) { (void)c; rn_log("steam: Init -> true"); return 1; }
+static uint32_t SteamAPI_Shutdown_(Ctx *c) { (void)c; return 0; }
+static uint32_t SteamAPI_RunCallbacks_(Ctx *c) { (void)c; return 0; }           // offline: no callback is ever posted
+static uint32_t SteamAPI_RegisterCallback_(Ctx *c) { (void)c; return 0; }
+static uint32_t SteamAPI_UnregisterCallback_(Ctx *c) { (void)c; return 0; }
+static uint32_t SteamAPI_RegisterCallResult_(Ctx *c) { (void)c; return 0; }
+static uint32_t SteamAPI_UnregisterCallResult_(Ctx *c) { (void)c; return 0; }
+#define IFACE(fn, k) static uint32_t fn##_(Ctx *c) { (void)c; return steam_interface(k); }
+IFACE(SteamUser, S_USER) IFACE(SteamClient, S_CLIENT) IFACE(SteamFriends, S_FRIENDS) IFACE(SteamApps, S_APPS)
+IFACE(SteamUtils, S_UTILS) IFACE(SteamUserStats, S_USERSTATS) IFACE(SteamRemoteStorage, S_REMOTESTORAGE)
+IFACE(SteamMatchmaking, S_MATCHMAKING) IFACE(SteamMatchmakingServers, S_MATCHMAKINGSERVERS) IFACE(SteamNetworking, S_NETWORKING)
+// ISteamUser slot 2: CSteamID GetSteamID() (thiscall). CSteamID is a class, so MSVC returns it through a hidden pointer:
+// [esp+4] = out, returned in eax, popped by the callee (the spike's proven answer: account 1, public universe, individual).
+static uint32_t ISteamUser_GetSteamID_(Ctx *c) {
+    uint32_t out = ARG(0);
+    st(c, out, 1, 4);
+    st(c, out + 4, 0x01100001u, 4);
+    return out;
+}
+
+// The SDK interface versions are the exe's strings: SteamClient009, SteamUser013, SteamUtils005, SteamFriends005,
+// STEAMAPPS_INTERFACE_VERSION003, STEAMUSERSTATS_INTERFACE_VERSION007, STEAMREMOTESTORAGE_INTERFACE_VERSION002, ...
+// ISteamClient009 slot 21: void SetWarningMessageHook(SteamAPIWarningMessageHook_t) (call site 0x18a1489, [vtable+0x54]).
+static uint32_t steam_warning_hook;
+static uint32_t ISteamClient_SetWarningMessageHook_(Ctx *c) { steam_warning_hook = ARG(0); return 0; }
+
+// Every other interface slot answers as GOG's shim, common.dll, answers it (thiscall; the callee pops its arguments).
+// host/steam_shim.inc, generated by tools/census/steam_shim.py from the maintainer's common.dll, lists the slots whose shim
+// body returns a constant (a global SteamAPI_Init fills, a string, a CSteamID through the hidden pointer, or nothing),
+// with the bytes each pops. The demo's steam_api.dll shares these entries; only GOG reaches them.
+enum { K_VOID, K_CONST, K_U8, K_U32, K_U64, K_STR, K_SID };
+#include "steam_shim.inc"
+#define SG(a, v) {a, v},
+static const struct { uint32_t a, v; } shim_globals[] = { STEAM_SHIM_GLOBALS(SG) };
+#define SS(a, s) {a, s},
+static const struct { uint32_t a; const char *s; } shim_strings[] = { STEAM_SHIM_STRINGS(SS) };
+static uint32_t shim_val(uint32_t a) {
+    for (size_t k = 0; k < sizeof shim_globals / sizeof *shim_globals; k++) if (shim_globals[k].a == a) return shim_globals[k].v;
+    return 0;   // unreachable: the generator refuses a slot whose global it does not know
+}
+static uint32_t shim_str(Ctx *c, uint32_t a) {
+    static uint32_t guest[sizeof shim_strings / sizeof *shim_strings];
+    for (size_t k = 0; k < sizeof shim_strings / sizeof *shim_strings; k++) {
+        if (shim_strings[k].a != a) continue;
+        if (!guest[k]) {
+            uint32_t n = (uint32_t)strlen(shim_strings[k].s) + 1;
+            guest[k] = guest_alloc(n);
+            memcpy(c->mem + guest[k], shim_strings[k].s, n);
+        }
+        return guest[k];
+    }
+    return 0;
+}
+static uint32_t shim_answer(Ctx *c, int kind, uint32_t arg) {
+    switch (kind) {
+    case K_CONST: return arg;
+    case K_U8: return shim_val(arg) & 0xff;
+    case K_U32: return shim_val(arg);
+    case K_U64: c->r[EDX] = shim_val(arg + 4); return shim_val(arg);
+    case K_STR: return shim_str(c, arg);
+    case K_SID: { uint32_t out = ARG(0); st(c, out, shim_val(arg), 4); st(c, out + 4, shim_val(arg + 4), 4); return out; }
+    default: return 0;   // K_VOID
+    }
+}
+#define SX(i, s, p, k, a, fn) static uint32_t i##_##s##_(Ctx *c) { return shim_answer(c, k, a); }
+STEAM_SHIM_SLOTS(SX)
+
+// The shim slots that are not constants (common.dll bodies cited):
+// ISteamApps 6, 7 BIsSubscribedApp(AppId_t), BIsDlcInstalled(AppId_t): one function, 0x10007b50, ret 4. Matches
+//   common.dll's filesystem check: true iff pc/dlcs/cnt_<name>/content exists for DLC app ids 50140..50147 (0xc3dc..0xc3e3).
+//   mafia2.exe 0x011a63e1 / 0x011a6408 call slots 7 then 6 per discovered /dlcs/cnt_* folder; false falls to 0x011a6427,
+//   which disables the pack and raises the "installed but ... not purchased" warning (text TDB 0x38aad99).
+//   The paths are absolute: the current directory starts at C:\MafiaII\pc (host/files.c cwd), so a relative "pc/dlcs/..."
+//   named C:\MafiaII\pc\pc\dlcs and every served pack read as not purchased.
+static const char *const steam_dlc_content[8] = {
+    "C:/MafiaII/pc/dlcs/cnt_made_man/content",         // 50140 (0xc3dc)
+    "C:/MafiaII/pc/dlcs/cnt_renegade/content",         // 50141 (0xc3dd)
+    "C:/MafiaII/pc/dlcs/cnt_vegas/content",            // 50142 (0xc3de)
+    "C:/MafiaII/pc/dlcs/cnt_greaser/content",          // 50143 (0xc3df)
+    "C:/MafiaII/pc/dlcs/cnt_war_hero/content",         // 50144 (0xc3e0)
+    "C:/MafiaII/pc/dlcs/cnt_jimmys_vendetta/content",  // 50145 (0xc3e1)
+    "C:/MafiaII/pc/dlcs/cnt_betrayal_of_jimmy/content", // 50146 (0xc3e2)
+    "C:/MafiaII/pc/dlcs/cnt_joes_adventures/content",  // 50147 (0xc3e3)
+};
+static uint32_t ISteamApps_BIsDlc_(Ctx *c) {
+    uint32_t app = ARG(0);
+    if (app < 50140 || app > 50147) return 0;
+    int id = gf_open(steam_dlc_content[app - 50140]);
+    static uint8_t logged[8];
+    if (!logged[app - 50140]++) rn_log("steam: BIsDlc(%u) -> %d", app, id >= 0);
+    if (id < 0) return 0;
+    gf_close(id);
+    return 1;
+}
+// ISteamUserStats (STEAMUSERSTATS_INTERFACE_VERSION007). Offline there is no stats server; what is lost is marked.
+// 0 RequestCurrentStats (0x100092a0, ret): calls slot 14 for the own CSteamID and Galaxy Stats()->Request..., true.
+// 7 SetAchievement(name) (0x100092d0, ret 4): forwards name to Galaxy Stats() (0x10001740), true. Logged: an unlock is
+//   evidence of game progress.
+// 10 StoreStats (0x10009410, ret): Galaxy Stats()->StoreStatsAndAchievements when signed in, true.
+// 14 RequestUserStats(CSteamID) (0x10009440, ret 8): a new SteamAPICall_t, and a queued UserStatsReceived_t
+//   {game 50130, k_EResultOK, user} for SteamAPI_RunCallbacks. LOST: the host posts no callbacks (SteamAPI_RunCallbacks_).
+// 12 GetAchievementDisplayAttribute(name, key) (0x10009430, ret 8): returns its first argument.
+static uint32_t ISteamUserStats_RequestCurrentStats_(Ctx *c) { (void)c; return 1; }
+static uint32_t ISteamUserStats_SetAchievement_(Ctx *c) {
+    char name[64];
+    uint32_t p = ARG(0), n = 0;
+    while (n + 1 < sizeof name && p && ld(c, p + n, 1)) { name[n] = (char)ld(c, p + n, 1); n++; }
+    name[n] = 0;
+    rn_log("steam: SetAchievement %s", name);
+    return 1;
+}
+static uint32_t ISteamUserStats_StoreStats_(Ctx *c) { (void)c; return 1; }
+static uint32_t ISteamUserStats_RequestUserStats_(Ctx *c) {
+    static uint32_t call;
+    c->r[EDX] = 0;
+    return ++call;
+}
+static uint32_t ISteamUserStats_GetAchievementDisplayAttribute_(Ctx *c) { return ARG(0); }
+// ISteamClient009 factories GetISteamX(hUser, hPipe, version) (ret 0xc; GetISteamUtils(hPipe, version) ret 8): the shim
+// news a 4-byte object with that interface's vtable (0x10008c80..0x10008da0); the host returns its one object.
+#define FACTORY(fn, k) static uint32_t fn##_(Ctx *c) { (void)c; return steam_interface(k); }
+FACTORY(ISteamClient_GetISteamUser, S_USER) FACTORY(ISteamClient_GetISteamFriends, S_FRIENDS)
+FACTORY(ISteamClient_GetISteamUtils, S_UTILS) FACTORY(ISteamClient_GetISteamMatchmaking, S_MATCHMAKING)
+FACTORY(ISteamClient_GetISteamMatchmakingServers, S_MATCHMAKINGSERVERS) FACTORY(ISteamClient_GetISteamUserStats, S_USERSTATS)
+FACTORY(ISteamClient_GetISteamApps, S_APPS) FACTORY(ISteamClient_GetISteamNetworking, S_NETWORKING)
+FACTORY(ISteamClient_GetISteamRemoteStorage, S_REMOTESTORAGE)
+
+// ---- wtsapi32.dll ----
+static uint32_t WTSRegisterSessionNotification_(Ctx *c) { (void)c; return 1; }
+static uint32_t WTSUnRegisterSessionNotification_(Ctx *c) { (void)c; return 1; }
+
+// ---- userenv.dll: CreateEnvironmentBlock(LPVOID *env, HANDLE token, BOOL inherit): a UTF-16 copy of the process block ----
+static uint32_t CreateEnvironmentBlock_(Ctx *c) {
+    uint32_t src = STR_ADDR + 0x400, n = 0;
+    while (G(src)[n] || G(src)[n + 1]) n++;
+    n += 2;
+    uint32_t w = guest_alloc(2 * n);
+    for (uint32_t k = 0; k < n; k++) st(c, w + 2 * k, (uint8_t)G(src)[k], 2);
+    st(c, ARG(0), w, 4);
+    return 1;
+}
+static uint32_t DestroyEnvironmentBlock_(Ctx *c) { guest_free(ARG(0)); return 1; }
+// GetUserProfileDirectoryA(token, dir, size*): the profile of the user Player (host/files.c save folder), XP's or 7's.
+static uint32_t GetUserProfileDirectoryA_(Ctx *c) {
+    const char *dir = rn_winver >= 0x0600 ? "C:\\Users\\Player" : "C:\\Documents and Settings\\Player";
+    uint32_t np = ARG(2), size = (uint32_t)strlen(dir) + 1;
+    if (!ARG(1) || ld(c, np, 4) < size) { st(c, np, size, 4); set_error(c, 122); return 0; }
+    memcpy(G(ARG(1)), dir, size);
+    st(c, np, size, 4);
+    return 1;
+}
+
+// ---- cudart32_30_9.dll + HW PhysX shims (RN_PHYSX_GPU=1 WebGPU execution; RN_PHYSX_GPU_DIAG=1 trace-only) ----
+// Default (neither env var set): module registration succeeds and runtime calls fail with cudaErrorInsufficientDriver.
+// With RN_PHYSX_GPU=1: real WebGPU compute worker (web/physx_gpu_worker.js) connected via SharedArrayBuffer ring.
+// With RN_PHYSX_GPU_DIAG=1 (or =sm10 / =sm11): trace-only diagnostic shims with no-op kernels.
+#define CUDA_NO_DRIVER 35
+static uint32_t cuda_last;
+static int cuda_gpu_exec(void) {
+    static int e = -1;
+    if (e < 0) {
+        const char *v = getenv("RN_PHYSX_GPU");
+        e = (v && !strcmp(v, "1")) ? 1 : 0;
+    }
+    return e;
+}
+static int cuda_diag_mode(void) {
+    static int m = -1;
+    if (m < 0) {
+        if (cuda_gpu_exec()) { m = 20; return m; }
+        const char *e = getenv("RN_PHYSX_GPU_DIAG");
+        if (!e || !*e) m = 0;
+        else if (!strcmp(e, "sm10")) m = 10;
+        else if (!strcmp(e, "sm11")) m = 11;
+        else m = 20;
+    }
+    return m;
+}
+static uint32_t cuda_fail(const char *fn) {
+    static int said;
+    if (!said++) rn_log("cudart: %s -> cudaErrorInsufficientDriver (no CUDA driver)", fn);
+    return cuda_last = CUDA_NO_DRIVER;
+}
+
+// ---- SharedArrayBuffer command ring for RN_PHYSX_GPU=1 (web/physx_gpu_worker.js) ----
+#define PG_RING_CAP_N  1024u
+#define PG_ENTRY_W     24u
+#define PG_OP_ALLOC    1u
+#define PG_OP_MEMSET   2u
+#define PG_OP_H2D      3u
+#define PG_OP_D2H      4u
+#define PG_OP_D2D      5u
+#define PG_OP_LAUNCH   6u
+#define PG_OP_SYNC     7u
+
+typedef struct {
+    int32_t ctrl[16];                           // 0:magic 1:ver 2:ready 3:head 4:tail 5:sync_req 6:sync_done 7:dev_base 8:dev_sz 9:cap 10:entryB 11:disp 12:d2hN 13:d2hB 14:h2dB 15:err
+    uint32_t entries[PG_RING_CAP_N][PG_ENTRY_W];
+} PhysxGpuRing;
+
+static PhysxGpuRing physx_ring = { .ctrl = { 0x50584750, 1, 0, 0, 0, 0, 0, (int32_t)0xd0000000u, 64 << 20, PG_RING_CAP_N, PG_ENTRY_W * 4, 0, 0, 0, 0, 0 } };
+static uint32_t physx_sync_seq;
+
+#ifdef __EMSCRIPTEN__
+EMSCRIPTEN_KEEPALIVE
+#endif
+uint32_t rn_physx_gpu_ring(void) {
+    return (uint32_t)(uintptr_t)&physx_ring;
+}
+
+static uint32_t physx_kernel_id(const char *name) {
+    if (!name) return 0;
+    if (strstr(name, "KernelFluidSimpleParticleD")) return 1;
+    if (strstr(name, "PxgCudaFluidCollisionConstraintsBatchD")) return 2;
+    if (strstr(name, "PxgCudaFluidCollisionDynamicResponseBatchD")) return 3;
+    if (strstr(name, "PxgCudaFluidCollisionStaticResponseBatchD")) return 4;
+    if (strstr(name, "PxgCudaFluidCollisionTrianglesBatchD_sm11")) return 5;
+    if (strstr(name, "PxgCudaFluidCollisionCapsuleShapesBatchD")) return 6;
+    if (strstr(name, "PxgCudaFluidCollisionBoxShapesBatchD")) return 7;
+    if (strstr(name, "PxgCudaFluidCollisionConvexShapesBatchD")) return 8;
+    return 0;
+}
+
+static void physx_ring_wait_ready(void) {
+#ifdef __EMSCRIPTEN__
+    int32_t r = __atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE);
+    if (r != 0) return;
+    int held = !rn_par || rn_hl_held;
+    if (held) gil_release();
+    for (int tries = 0; tries < 200; tries++) {
+        r = __atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE);
+        if (r != 0) break;
+        emscripten_futex_wait(&physx_ring.ctrl[2], 0, 50.0);
+    }
+    if (held) gil_acquire();
+#endif
+}
+
+static void physx_ring_push(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
+                            uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6,
+                            const uint8_t *arg_blob, uint32_t arg_bytes) {
+    physx_ring_wait_ready();
+    if (__atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE) != 1) return;
+    uint32_t head = (uint32_t)__atomic_load_n(&physx_ring.ctrl[3], __ATOMIC_RELAXED);
+#ifdef __EMSCRIPTEN__
+    for (int spins = 0; spins < 200; spins++) {
+        uint32_t tail = (uint32_t)__atomic_load_n(&physx_ring.ctrl[4], __ATOMIC_ACQUIRE);
+        if (head - tail < PG_RING_CAP_N - 2u) break;
+        emscripten_futex_wake(&physx_ring.ctrl[3], 1);
+        int held = !rn_par || rn_hl_held;
+        if (held) gil_release();
+        emscripten_futex_wait(&physx_ring.ctrl[4], (int32_t)tail, 10.0);
+        if (held) gil_acquire();
+    }
+#endif
+    uint32_t *e = physx_ring.entries[head & (PG_RING_CAP_N - 1u)];
+    e[0] = op; e[1] = a0; e[2] = a1; e[3] = a2; e[4] = a3; e[5] = a4; e[6] = a5; e[7] = a6;
+    if (arg_blob && arg_bytes) {
+        uint32_t n = arg_bytes > 64u ? 64u : arg_bytes;
+        memset(&e[8], 0, 64);
+        memcpy(&e[8], arg_blob, n);
+    }
+    __atomic_store_n(&physx_ring.ctrl[3], (int32_t)(head + 1u), __ATOMIC_RELEASE);
+    // OP_ALLOC happens at boot (before the first SYNC): wake the now-tickless worker so the arena resize and log
+    // are processed promptly instead of waiting for the first frame's synchronize.
+    if (op == PG_OP_ALLOC) {
+#ifdef __EMSCRIPTEN__
+        emscripten_futex_wake(&physx_ring.ctrl[3], 1);
+#endif
+    }
+}
+
+static void physx_ring_sync(void) {
+    physx_ring_wait_ready();
+    if (__atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE) != 1) return;
+    uint32_t seq = ++physx_sync_seq;
+    physx_ring_push(PG_OP_SYNC, seq, 0, 0, 0, 0, 0, 0, NULL, 0);
+    __atomic_store_n(&physx_ring.ctrl[5], (int32_t)seq, __ATOMIC_RELEASE);
+#ifdef __EMSCRIPTEN__
+    emscripten_futex_wake(&physx_ring.ctrl[3], 1);
+    int held = !rn_par || rn_hl_held;
+    if (held) gil_release();
+    for (int tries = 0; tries < 200; tries++) {
+        int32_t done = __atomic_load_n(&physx_ring.ctrl[6], __ATOMIC_ACQUIRE);
+        if ((uint32_t)done >= seq) break;
+        emscripten_futex_wait(&physx_ring.ctrl[6], done, 25.0);
+    }
+    if (held) gil_acquire();
+    if ((uint32_t)__atomic_load_n(&physx_ring.ctrl[6], __ATOMIC_ACQUIRE) < seq) {
+        static int tmo;
+        if (tmo++ < 5) rn_log("physx-gpu: WARN sync #%u timed out waiting for worker", seq);
+    }
+#endif
+}
+
+typedef struct { uint32_t host_fn; char name[96]; uint32_t calls, last_gx, last_gy, last_bx, last_by, max_shm, last_argb; } CudaFnRec;
+typedef struct { uint32_t host_var; char name[64]; uint32_t binds, copies; uint64_t copy_bytes; } CudaSymRec;
+typedef struct { uint32_t base, size; uint8_t *host; } CudaDevArena;
+static CudaFnRec cuda_fns[128]; static int cuda_fn_n;
+static CudaSymRec cuda_syms[96]; static int cuda_sym_n;
+#define CUDA_MAX_ARENAS 64
+static CudaDevArena cuda_arenas[CUDA_MAX_ARENAS]; static int cuda_arena_n;
+static uint32_t cuda_dev_next = 0xd0000000u;
+static uint64_t cuda_cpy_cnt[2][4], cuda_cpy_bytes[2][4]; // [async][kind 0..3]
+static uint32_t cuda_cpy_max[2][4];
+static uint32_t cuda_sync_cnt, cuda_memset_cnt, cuda_ev_create, cuda_ev_rec, cuda_ev_sync, cuda_ev_query, cuda_ev_elapsed;
+static uint32_t cuda_bind_cnt, cuda_unbind_cnt, cuda_tosym_cnt, cuda_launch_total;
+static uint32_t cuda_dump_tick;
+static uint64_t cuda_last_dump_us;
+static __thread uint32_t cfg_gx, cfg_gy, cfg_bx, cfg_by, cfg_shm, cfg_argb;
+static __thread uint8_t  cfg_args[64];
+
+static uint8_t *cuda_dev_ptr(uint32_t va, uint32_t len) {
+    for (int i = 0; i < cuda_arena_n; i++) {
+        uint32_t b = cuda_arenas[i].base, s = cuda_arenas[i].size;
+        if (b && va >= b && va <= b + s && len <= b + s - va) return cuda_arenas[i].host + (va - b);
+    }
+    return NULL;
+}
+static void cuda_diag_maybe_dump(int force) {
+    uint64_t now = now_us();
+    if (!force && now < cuda_last_dump_us + 5000000ULL) return;
+    cuda_last_dump_us = now;
+    rn_log("hwdiag_summary launches=%u sync=%u memset=%u bindTex=%u unbindTex=%u toSym=%u ev(cr=%u,rec=%u,syn=%u,q=%u,el=%u)",
+           cuda_launch_total, cuda_sync_cnt, cuda_memset_cnt, cuda_bind_cnt, cuda_unbind_cnt, cuda_tosym_cnt,
+           cuda_ev_create, cuda_ev_rec, cuda_ev_sync, cuda_ev_query, cuda_ev_elapsed);
+    for (int a = 0; a < 2; a++) for (int k = 0; k < 4; k++) {
+        if (!cuda_cpy_cnt[a][k]) continue;
+        rn_log("hwdiag_cpy %s kind=%d calls=%llu bytes=%llu avg=%llu max=%u",
+               a ? "Async" : "Sync ", k, (unsigned long long)cuda_cpy_cnt[a][k],
+               (unsigned long long)cuda_cpy_bytes[a][k],
+               (unsigned long long)(cuda_cpy_bytes[a][k] / cuda_cpy_cnt[a][k]), cuda_cpy_max[a][k]);
+    }
+    for (int i = 0; i < cuda_fn_n; i++) {
+        if (!cuda_fns[i].calls) continue;
+        rn_log("hwdiag_kern calls=%u grid=(%u,%u) blk=(%u,%u) shm=%u argB=%u fn=%08x %s",
+               cuda_fns[i].calls, cuda_fns[i].last_gx, cuda_fns[i].last_gy,
+               cuda_fns[i].last_bx, cuda_fns[i].last_by, cuda_fns[i].max_shm,
+               cuda_fns[i].last_argb, cuda_fns[i].host_fn, cuda_fns[i].name);
+    }
+    for (int i = 0; i < cuda_sym_n; i++) {
+        if (!cuda_syms[i].binds && !cuda_syms[i].copies) continue;
+        rn_log("hwdiag_sym binds=%u copies=%u bytes=%llu %s",
+               cuda_syms[i].binds, cuda_syms[i].copies, (unsigned long long)cuda_syms[i].copy_bytes, cuda_syms[i].name);
+    }
+}
+static uint8_t *cuda_guest_ptr(Ctx *c, uint32_t va, uint32_t len) {
+    if (va < 0x10000u || va >= c->memsz || len > c->memsz - va) return NULL;
+    return (uint8_t *)G(va);
+}
+static uint32_t cudaRegisterFatBinary_(Ctx *c) {
+    static uint32_t h;
+    if (cuda_diag_mode()) {
+        uint32_t fb = ARG(0);
+        uint32_t idp = (fb >= 0x10000u && fb + 0x14u <= c->memsz) ? ld(c, fb + 0x10, 4) : 0;
+        const char *idstr = (idp >= 0x10000u && idp < c->memsz) ? G(idp) : "?";
+        static int nfb;
+        rn_log("hwdiag: __cudaRegisterFatBinary #%d fb=%08x ident=%s", ++nfb, fb, idstr);
+        return fb ? fb : (h ? h : (h = guest_alloc(16)));
+    }
+    if (!h) h = guest_alloc(16);
+    return h;
+}
+static uint32_t cudaRegisterFunction_(Ctx *c) {
+    if (cuda_diag_mode() && cuda_fn_n < 128) {
+        CudaFnRec *r = &cuda_fns[cuda_fn_n++];
+        memset(r, 0, sizeof *r);
+        r->host_fn = ARG(1);
+        uint32_t nm = ARG(2) ? ARG(2) : ARG(3);
+        snprintf(r->name, sizeof r->name, "%s", nm ? G(nm) : "?");
+    }
+    return 0;
+}
+static uint32_t cudaRegisterSym_(Ctx *c) {
+    if (cuda_diag_mode() && cuda_sym_n < 96) {
+        CudaSymRec *r = &cuda_syms[cuda_sym_n++];
+        memset(r, 0, sizeof *r);
+        r->host_var = ARG(1);
+        uint32_t nm = ARG(3) ? ARG(3) : ARG(2);
+        snprintf(r->name, sizeof r->name, "%s", nm ? G(nm) : "?");
+    }
+    return 0;
+}
+static uint32_t cudaOk_(Ctx *c) { (void)c; return 0; }
+static uint32_t cudaGetLastError_(Ctx *c) { (void)c; uint32_t e = cuda_last; cuda_last = 0; return e; }
+// cudaCreateChannelDesc(x, y, z, w, kind) returns a 20-byte struct through a hidden first pointer.
+static uint32_t cudaCreateChannelDesc_(Ctx *c) {
+    for (int k = 0; k < 5; k++) st(c, ARG(0) + 4 * k, ARG(1 + k), 4);
+    return ARG(0);
+}
+static uint32_t cudaGetDeviceProperties_(Ctx *c) {
+    int dm = cuda_diag_mode();
+    if (!dm) return cuda_fail("cudaGetDeviceProperties");
+    uint32_t p = ARG(0), dev = ARG(1);
+    memset(G(p), 0, 0x1e0);
+    int maj = dm == 20 ? 2 : 1, min = dm == 11 ? 1 : 0;
+    snprintf(G(p), 256, "WebGPU Virtual Fermi sm_%d%d", maj, min);
+    st(c, p + 0x100, 0x20000000u, 4);   // totalGlobalMem = 512 MiB (>= 248 MiB)
+    st(c, p + 0x104, maj >= 2 ? 0xc000u : 0x4000u, 4); // sharedMemPerBlock
+    st(c, p + 0x108, maj >= 2 ? 32768u : 8192u, 4);    // regsPerBlock
+    st(c, p + 0x10c, 32u, 4);           // warpSize
+    st(c, p + 0x110, 0x7fffffffu, 4);   // memPitch
+    st(c, p + 0x114, maj >= 2 ? 1024u : 512u, 4);      // maxThreadsPerBlock
+    st(c, p + 0x118, maj >= 2 ? 1024u : 512u, 4); st(c, p + 0x11c, maj >= 2 ? 1024u : 512u, 4); st(c, p + 0x120, 64u, 4);
+    st(c, p + 0x124, 65535u, 4); st(c, p + 0x128, 65535u, 4); st(c, p + 0x12c, 65535u, 4);
+    st(c, p + 0x130, 1400000u, 4);      // clockRate kHz
+    st(c, p + 0x134, 65536u, 4);        // totalConstMem
+    st(c, p + 0x138, (uint32_t)maj, 4); // major
+    st(c, p + 0x13c, (uint32_t)min, 4); // minor
+    st(c, p + 0x140, 512u, 4);          // textureAlignment
+    st(c, p + 0x144, 1u, 4);            // deviceOverlap
+    st(c, p + 0x148, 8u, 4);            // multiProcessorCount
+    st(c, p + 0x154, 1u, 4);            // canMapHostMemory
+    st(c, p + 0x15c, 1u, 4);            // concurrentKernels
+    rn_log("hwdiag: cudaGetDeviceProperties(dev=%u) -> sm_%d%d 512MiB 8SM", dev, maj, min);
+    return cuda_last = 0;
+}
+static uint32_t cudaMalloc_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaMalloc");
+    uint32_t out = ARG(0), sz = ARG(1);
+    int slot = -1;
+    for (int i = 0; i < cuda_arena_n; i++) if (!cuda_arenas[i].base) { slot = i; break; }
+    if (slot < 0) {
+        if (cuda_arena_n >= CUDA_MAX_ARENAS) { rn_log("hwdiag: cudaMalloc(%u) arena table full (%d)", sz, CUDA_MAX_ARENAS); return cuda_last = 2; }
+        slot = cuda_arena_n++;
+    }
+    uint8_t *buf = NULL;
+    if (!cuda_gpu_exec()) {
+        buf = calloc(1, sz ? sz : 16);
+        if (!buf) { rn_log("hwdiag: cudaMalloc(%u) OOM", sz); return cuda_last = 2; }
+    }
+    uint32_t va = cuda_dev_next;
+    uint32_t span = (sz + 0xfffu) & ~0xfffu;
+    if (!span) span = 0x1000u;
+    cuda_dev_next += span + 0x10000u;
+    cuda_arenas[slot] = (CudaDevArena){va, sz, buf};
+    st(c, out, va, 4);
+    if (cuda_gpu_exec()) {
+        __atomic_store_n(&physx_ring.ctrl[7], (int32_t)va, __ATOMIC_RELEASE);
+        __atomic_store_n(&physx_ring.ctrl[8], (int32_t)sz, __ATOMIC_RELEASE);
+        physx_ring_push(PG_OP_ALLOC, va, sz, 0, 0, 0, 0, 0, NULL, 0);
+    }
+    rn_log("hwdiag: cudaMalloc(%u B = %.1f MiB) -> dev %08x%s", sz, sz / 1048576.0, va,
+           cuda_gpu_exec() ? " [WebGPU]" : "");
+    return cuda_last = 0;
+}
+static uint32_t cudaMallocHost_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaMallocHost");
+    uint32_t out = ARG(0), sz = ARG(1);
+    uint32_t p = guest_alloc(sz ? sz : 16);
+    if (!p) { rn_log("hwdiag: cudaMallocHost(%u) FAILED", sz); return cuda_last = 2; }
+    st(c, out, p, 4);
+    rn_log("hwdiag: cudaMallocHost(%u B = %.1f MiB) -> guest %08x", sz, sz / 1048576.0, p);
+    return cuda_last = 0;
+}
+static uint32_t cudaFree_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaFree");
+    uint32_t va = ARG(0);
+    rn_log("hwdiag: cudaFree(%08x)", va);
+    if (va) {
+        int live = 0;
+        for (int i = 0; i < cuda_arena_n; i++) {
+            if (cuda_arenas[i].base == va) {
+                free(cuda_arenas[i].host);
+                cuda_arenas[i] = (CudaDevArena){0, 0, NULL};
+            } else if (cuda_arenas[i].base) {
+                live++;
+            }
+        }
+        if (!live) { cuda_arena_n = 0; cuda_dev_next = 0xd0000000u; }
+    }
+    cuda_diag_maybe_dump(1);
+    return cuda_last = 0;
+}
+static uint32_t cudaFreeHost_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaFreeHost");
+    rn_log("hwdiag: cudaFreeHost(%08x)", ARG(0));
+    if (ARG(0)) guest_free(ARG(0));
+    return cuda_last = 0;
+}
+static uint32_t cudaMemset_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaMemset");
+    uint32_t ptr = ARG(0), val = ARG(1), sz = ARG(2);
+    cuda_memset_cnt++;
+    if (cuda_gpu_exec()) {
+        physx_ring_push(PG_OP_MEMSET, ptr, val & 0xffu, sz, 0, 0, 0, 0, NULL, 0);
+    } else {
+        uint8_t *d = cuda_dev_ptr(ptr, sz);
+        if (d) memset(d, (int)(val & 0xff), sz);
+    }
+    return cuda_last = 0;
+}
+static uint32_t cuda_do_cpy(Ctx *c, int is_async) {
+    uint32_t dst = ARG(0), src = ARG(1), sz = ARG(2), kind = ARG(3);
+    uint32_t k = kind < 4 ? kind : 0;
+    cuda_cpy_cnt[is_async][k]++;
+    cuda_cpy_bytes[is_async][k] += sz;
+    if (sz > cuda_cpy_max[is_async][k]) cuda_cpy_max[is_async][k] = sz;
+    static int trace_n;
+    if (trace_n < 40) {
+        trace_n++;
+        rn_log("hwdiag_trace cpy%s kind=%u dst=%08x src=%08x sz=%u ra=%08x",
+               is_async ? "Async" : "", kind, dst, src, sz, ld(c, c->r[ESP], 4));
+    }
+    if (sz > 0) {
+        if (cuda_gpu_exec()) {
+            if (kind == 1) physx_ring_push(PG_OP_H2D, dst, src, sz, 0, 0, 0, 0, NULL, 0);
+            else if (kind == 2) physx_ring_push(PG_OP_D2H, dst, src, sz, 0, 0, 0, 0, NULL, 0);
+            else if (kind == 3) physx_ring_push(PG_OP_D2D, dst, src, sz, 0, 0, 0, 0, NULL, 0);
+            else {
+                uint8_t *dp = cuda_guest_ptr(c, dst, sz), *sp = cuda_guest_ptr(c, src, sz);
+                if (dp && sp) memmove(dp, sp, sz);
+            }
+            if (!is_async && kind != 0) physx_ring_sync();
+        } else {
+            uint8_t *dp = (kind == 1 || kind == 3) ? cuda_dev_ptr(dst, sz) : cuda_guest_ptr(c, dst, sz);
+            uint8_t *sp = (kind == 2 || kind == 3) ? cuda_dev_ptr(src, sz) : cuda_guest_ptr(c, src, sz);
+            if (dp && sp) memcpy(dp, sp, sz);
+            else {
+                static int bad;
+                if (bad++ < 10) rn_log("hwdiag_warn: cpy%s kind=%u dst=%08x(%p) src=%08x(%p) sz=%u out-of-range",
+                                       is_async ? "Async" : "", kind, dst, (void *)dp, src, (void *)sp, sz);
+            }
+        }
+    }
+    // hwdiag summary cadence is 5 s wall: check every 32nd copy instead of crossing to the clock on every async memcpy
+    // (the APEX bench issues ~2,000 copies/s; diag output stays within 16 ms of the old cadence and idle costs nothing).
+    if (++cuda_dump_tick >= 32) { cuda_dump_tick = 0; cuda_diag_maybe_dump(0); }
+    return cuda_last = 0;
+}
+static uint32_t cudaMemcpy_(Ctx *c) { return cuda_diag_mode() ? cuda_do_cpy(c, 0) : cuda_fail("cudaMemcpy"); }
+static uint32_t cudaMemcpyAsync_(Ctx *c) { return cuda_diag_mode() ? cuda_do_cpy(c, 1) : cuda_fail("cudaMemcpyAsync"); }
+static uint32_t cudaConfigureCall_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaConfigureCall");
+    cfg_gx = ARG(0); cfg_gy = ARG(1); cfg_bx = ARG(3); cfg_by = ARG(4); cfg_shm = ARG(6); cfg_argb = 0;
+    memset(cfg_args, 0, sizeof cfg_args);
+    return cuda_last = 0;
+}
+static uint32_t cudaSetupArgument_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaSetupArgument");
+    uint32_t ptr = ARG(0), sz = ARG(1), off = ARG(2);
+    uint32_t end = off + sz;
+    if (end > cfg_argb) cfg_argb = end;
+    if (ptr && sz && off < sizeof cfg_args) {
+        uint32_t cp = off + sz <= sizeof cfg_args ? sz : (uint32_t)(sizeof cfg_args - off);
+        uint8_t *sp = cuda_guest_ptr(c, ptr, cp);
+        if (sp) memcpy(cfg_args + off, sp, cp);
+    }
+    return cuda_last = 0;
+}
+static uint32_t cudaLaunch_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaLaunch");
+    uint32_t entry = ARG(0);
+    cuda_launch_total++;
+    const char *nm = "?";
+    int found = 0;
+    for (int i = 0; i < cuda_fn_n; i++) {
+        if (cuda_fns[i].host_fn == entry) {
+            CudaFnRec *r = &cuda_fns[i];
+            r->calls++; r->last_gx = cfg_gx; r->last_gy = cfg_gy; r->last_bx = cfg_bx; r->last_by = cfg_by;
+            if (cfg_shm > r->max_shm) r->max_shm = cfg_shm;
+            r->last_argb = cfg_argb;
+            nm = r->name;
+            found = 1; break;
+        }
+    }
+    if (!found && cuda_fn_n < 128) {
+        CudaFnRec *r = &cuda_fns[cuda_fn_n++];
+        memset(r, 0, sizeof *r);
+        r->host_fn = entry; r->calls = 1; r->last_gx = cfg_gx; r->last_gy = cfg_gy;
+        r->last_bx = cfg_bx; r->last_by = cfg_by; r->max_shm = cfg_shm; r->last_argb = cfg_argb;
+        snprintf(r->name, sizeof r->name, "unreg_%08x", entry);
+        nm = r->name;
+    }
+    if (cuda_gpu_exec()) {
+        uint32_t kid = physx_kernel_id(nm);
+        if (kid) {
+            physx_ring_push(PG_OP_LAUNCH, kid, cfg_gx, cfg_gy, cfg_bx, cfg_by, cfg_shm, cfg_argb, cfg_args, cfg_argb);
+        }
+    }
+    if (cuda_launch_total <= 40) {
+        rn_log("hwdiag_trace launch #%u grid=(%u,%u) blk=(%u,%u) shm=%u argB=%u %s",
+               cuda_launch_total, cfg_gx, cfg_gy, cfg_bx, cfg_by, cfg_shm, cfg_argb, nm);
+    }
+    if (cuda_launch_total == 1 || cuda_launch_total == 20 || (cuda_launch_total & 255) == 0) cuda_diag_maybe_dump(cuda_launch_total <= 20);
+    return cuda_last = 0;
+}
+static uint32_t cudaBindTexture_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaBindTexture");
+    cuda_bind_cnt++;
+    if (ARG(0)) st(c, ARG(0), 0, 4);
+    uint32_t tex = ARG(1);
+    for (int i = 0; i < cuda_sym_n; i++) if (cuda_syms[i].host_var == tex) { cuda_syms[i].binds++; break; }
+    return cuda_last = 0;
+}
+static uint32_t cudaUnbindTexture_(Ctx *c) { if (!cuda_diag_mode()) return cuda_fail("cudaUnbindTexture"); cuda_unbind_cnt++; return cuda_last = 0; }
+static uint32_t cudaMemcpyToSymbolAsync_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaMemcpyToSymbolAsync");
+    cuda_tosym_cnt++;
+    uint32_t sym = ARG(0), sz = ARG(2);
+    int hit = 0;
+    for (int i = 0; i < cuda_sym_n; i++) if (cuda_syms[i].host_var == sym) { cuda_syms[i].copies++; cuda_syms[i].copy_bytes += sz; hit = 1; break; }
+    if (!hit && sym >= 0x10000u && sym < c->memsz) {
+        for (int i = 0; i < cuda_sym_n; i++) if (!strcmp(cuda_syms[i].name, G(sym))) { cuda_syms[i].copies++; cuda_syms[i].copy_bytes += sz; break; }
+    }
+    return cuda_last = 0;
+}
+static uint32_t cudaThreadSynchronize_(Ctx *c) {
+    if (!cuda_diag_mode()) return cuda_fail("cudaThreadSynchronize");
+    cuda_sync_cnt++;
+    if (cuda_gpu_exec()) physx_ring_sync();
+    cuda_diag_maybe_dump(0);
+    return cuda_last = 0;
+}
+static uint32_t cudaEventCreate_(Ctx *c) { if (!cuda_diag_mode()) return cuda_fail("cudaEventCreate"); static uint32_t ev = 0x5000; cuda_ev_create++; if (ARG(0)) st(c, ARG(0), ++ev, 4); return cuda_last = 0; }
+static uint32_t cudaEventRecord_(Ctx *c) { if (!cuda_diag_mode()) return cuda_fail("cudaEventRecord"); cuda_ev_rec++; return cuda_last = 0; }
+static uint32_t cudaEventSynchronize_(Ctx *c) { if (!cuda_diag_mode()) return cuda_fail("cudaEventSynchronize"); cuda_ev_sync++; return cuda_last = 0; }
+static uint32_t cudaEventQuery_(Ctx *c) { if (!cuda_diag_mode()) return cuda_fail("cudaEventQuery"); cuda_ev_query++; return cuda_last = 0; }
+static uint32_t cudaEventElapsedTime_(Ctx *c) { if (!cuda_diag_mode()) return cuda_fail("cudaEventElapsedTime"); cuda_ev_elapsed++; if (ARG(0)) st(c, ARG(0), 0, 4); return cuda_last = 0; }
+
+// ---- PhysXDevice.dll / nvapi.dll / nvcuda.dll (only resolved when RN_PHYSX_GPU_DIAG is set) ----
+static uint32_t physxDevInit_(Ctx *c) { (void)c; static int s; if (!s++) rn_log("hwdiag: physxDevInit -> 0"); return 0; }
+static uint32_t physxDevClose_(Ctx *c) { (void)c; return 0; }
+static uint32_t physxDevGetHwSelection_(Ctx *c) {
+    uint32_t buf = ARG(0), len = ARG(1);
+    if (buf && len >= 4) memcpy(G(buf), "GPU", 4);
+    rn_log("hwdiag: physxDevGetHwSelection(len=%u) -> \"GPU\" (0)", len);
+    return 0;
+}
+static uint32_t physxDevGet_(Ctx *c) { if (ARG(0)) st(c, ARG(0), 0, 4); return 0; }
+static uint32_t physxDevGetCudaOrdinal_(Ctx *c) {
+    if (ARG(0)) st(c, ARG(0), 0, 4);
+    rn_log("hwdiag: physxDevGetCudaOrdinal(dev=%u) -> 0", ARG(1));
+    return 0;
+}
+static uint32_t NvAPI_Initialize_(Ctx *c) { (void)c; static int s; if (!s++) rn_log("hwdiag: NvAPI_Initialize -> 0"); return 0; }
+static uint32_t nvapi_QueryInterface_(Ctx *c) {
+    uint32_t id = ARG(0);
+    rn_log("hwdiag: nvapi_QueryInterface(0x%08x)", id);
+    if (id == 0x0150e828u) return host_addr_of("nvapi.dll", "NvAPI_Initialize");
+    return 0;
+}
+static uint32_t cuInit_(Ctx *c) { rn_log("hwdiag: cuInit(%u) -> 0", ARG(0)); return 0; }
+static uint32_t cuDeviceGetCount_(Ctx *c) { if (ARG(0)) st(c, ARG(0), 1, 4); return 0; }
+static uint32_t cuDeviceGet_(Ctx *c) { if (ARG(0)) st(c, ARG(0), ARG(1), 4); return 0; }
+static uint32_t cuCtxCreate_(Ctx *c) {
+    if (ARG(0)) st(c, ARG(0), 0xdead0001u, 4);
+    rn_log("hwdiag: cuCtxCreate(flags=0x%x, dev=%u) -> 0", ARG(1), ARG(2));
+    return 0;
+}
+static uint32_t cuCtxDetach_(Ctx *c) { rn_log("hwdiag: cuCtxDetach(%08x) -> 0", ARG(0)); cuda_diag_maybe_dump(1); return 0; }
+static uint32_t cuStubOk_(Ctx *c) { (void)c; return 0; }
+
+// ---- version.dll ----
+// The RT_VERSION resource of a PE file on disk (through the game file layer). The A functions report twice the resource
+// size, as Windows does, and VerQueryValueA converts a string value into the upper half.
+static uint8_t *pe_version(const char *path, uint32_t *len) {
+    int id = gf_open(path);
+    if (id < 0) return NULL;
+    uint64_t n = gf_size(id);
+    uint8_t *f = n >= 0x40 && n < (64u << 20) ? malloc(n) : NULL, *out = NULL;
+    if (!f || gf_read(id, 0, f, (uint32_t)n) != (int64_t)n) goto done;
+    #define U32(o) ((o) + 4 <= n ? (uint32_t)f[o] | f[(o) + 1] << 8 | f[(o) + 2] << 16 | (uint32_t)f[(o) + 3] << 24 : 0)
+    #define U16(o) ((o) + 2 <= n ? (uint32_t)(f[o] | f[(o) + 1] << 8) : 0)
+    uint32_t pe = U32(0x3c), nsec = U16(pe + 6), sec = pe + 24 + U16(pe + 20), magic = U16(pe + 24);
+    uint32_t rsrc = U32(pe + 24 + (magic == 0x20b ? 112 : 96) + 8 * 2);
+    if (!rsrc) goto done;
+    uint32_t delta = 0, found = 0;                      // file offset = rva - delta, inside the section holding rsrc
+    for (uint32_t k = 0; k < nsec; k++) {
+        uint32_t s0 = sec + 40 * k, va = U32(s0 + 12), sz = U32(s0 + 16);
+        if (rsrc >= va && rsrc < va + sz) { delta = va - U32(s0 + 20); found = 1; }
+    }
+    if (!found) goto done;
+    uint32_t root = rsrc - delta, dir = root, e = 0;
+    for (int level = 0; level < 3; level++) {           // type 16, the first name, the first language
+        uint32_t cnt = U16(dir + 12) + U16(dir + 14), hit = 0;
+        for (uint32_t k = 0; k < cnt && !hit; k++) {
+            e = dir + 16 + 8 * k;
+            if (level || U32(e) == 16) hit = 1;
+        }
+        if (!hit) goto done;
+        uint32_t o = U32(e + 4);
+        if (level < 2) { if (!(o >> 31)) goto done; dir = root + (o & 0x7fffffff); }
+        else { if (o >> 31) goto done; e = root + o; }
+    }
+    uint32_t off = U32(e) - delta, size = U32(e + 4);
+    if ((uint64_t)off + size > n || size < 6) goto done;
+    if ((out = malloc(size))) { memcpy(out, f + off, size); *len = size; }
+    #undef U32
+    #undef U16
+done:
+    free(f);
+    gf_close(id);
+    return out;
+}
+static uint32_t GetFileVersionInfoSizeA_(Ctx *c) {
+    uint32_t len = 0;
+    uint8_t *v = pe_version((const char *)G(ARG(0)), &len);
+    if (ARG(1)) st(c, ARG(1), 0, 4);
+    if (!v) { set_error(c, 1813); return 0; }          // ERROR_RESOURCE_TYPE_NOT_FOUND
+    free(v);
+    return 2 * len;
+}
+static uint32_t GetFileVersionInfoA_(Ctx *c) {
+    uint32_t len = 0, cap = ARG(2), out = ARG(3);
+    uint8_t *v = pe_version((const char *)G(ARG(0)), &len);
+    if (!v) { set_error(c, 1813); return 0; }
+    memset(G(out), 0, cap);
+    memcpy(G(out), v, len < cap ? len : cap);
+    free(v);
+    return 1;
+}
+// VerQueryValueA(block, "\\A\\B", &ptr, &len): walk the VS_VERSIONINFO tree, keys compared case-insensitively.
+static uint32_t VerQueryValueA_(Ctx *c) {
+    uint32_t block = ARG(0), node = block, pp = ARG(2), pl = ARG(3);
+    const char *q = (const char *)G(ARG(1));
+    #define KEYEND(n) ({ uint32_t a = (n) + 6; while (ld(c, a, 2)) a += 2; (a + 2 + 3) & ~3u; })
+    while (*q) {
+        while (*q == '\\') q++;
+        if (!*q) break;
+        size_t kl = strcspn(q, "\\");
+        uint32_t end = node + ld(c, node, 2), vlen = ld(c, node + 2, 2), text = ld(c, node + 4, 2);
+        uint32_t ch = (KEYEND(node) + (text ? 2 * vlen : vlen) + 3) & ~3u, hit = 0;
+        while (ch + 6 <= end && ld(c, ch, 2)) {
+            size_t i = 0;
+            for (; i < kl && ld(c, ch + 6 + 2 * i, 2) && tolower(ld(c, ch + 6 + 2 * i, 2)) == tolower((uint8_t)q[i]); i++) ;
+            if (i == kl && !ld(c, ch + 6 + 2 * kl, 2)) { hit = ch; break; }
+            ch = (ch + ld(c, ch, 2) + 3) & ~3u;
+        }
+        if (!hit) { set_error(c, 1813); return 0; }
+        node = hit;
+        q += kl;
+    }
+    uint32_t val = KEYEND(node), vlen = ld(c, node + 2, 2);
+    #undef KEYEND
+    if (ld(c, node + 4, 2) && vlen) {                  // a string: its ANSI copy in the upper half of the buffer
+        uint32_t a = block + ld(c, block, 2) + (val - block) / 2;
+        for (uint32_t k = 0; k < vlen; k++) st(c, a + k, (uint8_t)ld(c, val + 2 * k, 2), 1);
+        val = a;
+    }
+    if (pp) st(c, pp, val, 4);
+    if (pl) st(c, pl, vlen, 4);
+    return vlen != 0;
+}
+
+// ---- iphlpapi.dll ----
+// GetAdaptersInfo(info, &size): one wired Ethernet adapter, IP_ADAPTER_INFO (640 bytes). PhysXLoader 0x10001600 takes the
+// MAC of the last adapter to compare with HKLM "enableLocalPhysXCore" (a developer switch, absent here).
+static void ip_addr_string(Ctx *c, uint32_t p, const char *ip, const char *mask) {
+    memset(G(p), 0, 40);
+    snprintf((char *)G(p + 4), 16, "%s", ip);
+    snprintf((char *)G(p + 20), 16, "%s", mask);
+}
+static uint32_t GetAdaptersInfo_(Ctx *c) {
+    uint32_t out = ARG(0), sz = ARG(1);
+    if (!sz) return 87;                                          // ERROR_INVALID_PARAMETER
+    if (!out || ld(c, sz, 4) < 640) { st(c, sz, 640, 4); return 111; }   // ERROR_BUFFER_OVERFLOW
+    memset(G(out), 0, 640);
+    st(c, out + 4, 2, 4);                                        // ComboIndex
+    snprintf((char *)G(out + 8), 260, "{4D36E972-E325-11CE-BFC1-08002BE10318}");
+    snprintf((char *)G(out + 0x10c), 132, "Realtek RTL8168C(P)/8111C(P) PCI-E Gigabit Ethernet NIC");
+    static const uint8_t mac[6] = {0x00, 0x1d, 0x60, 0x4a, 0x2c, 0x91};
+    st(c, out + 0x190, 6, 4);
+    memcpy(G(out + 0x194), mac, 6);
+    st(c, out + 0x19c, 2, 4);                                    // Index
+    st(c, out + 0x1a0, 6, 4);                                    // MIB_IF_TYPE_ETHERNET
+    st(c, out + 0x1a4, 1, 4);                                    // DhcpEnabled
+    ip_addr_string(c, out + 0x1ac, "192.168.1.100", "255.255.255.0");
+    ip_addr_string(c, out + 0x1d4, "192.168.1.1", "0.0.0.0");
+    ip_addr_string(c, out + 0x1fc, "192.168.1.1", "");
+    ip_addr_string(c, out + 0x228, "", "");
+    ip_addr_string(c, out + 0x250, "", "");
+    uint32_t t = (uint32_t)time(NULL);
+    st(c, out + 0x278, t - 3600, 4); st(c, out + 0x27c, t + 82800, 4);
+    return 0;
+}
+
+// ---- xinput1_3.dll by ordinal: 2 XInputGetState, 3 XInputSetState, 4 XInputGetCapabilities, 5 XInputEnable ----
+// Backed by the shared gamepad slots in host/input.c (fed by W3C Gamepad API in web/input.js or native injection).
+#define XINPUT_ERROR_SUCCESS 0u
+#define XINPUT_ERROR_BAD_ARGUMENTS 160u
+#define XINPUT_ERROR_DEVICE_NOT_CONNECTED 1167u
+static int xinput_enabled = 1;
+
+static uint32_t XInputGetState_(Ctx *c) {
+    uint32_t idx = ARG(0), out = ARG(1);
+    if (!out) return XINPUT_ERROR_BAD_ARGUMENTS;
+    uint32_t packet = 0;
+    uint16_t buttons = 0;
+    uint8_t lt = 0, rt = 0;
+    int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+    if (!input_gamepad_get(idx, &packet, &buttons, &lt, &rt, &lx, &ly, &rx, &ry))
+        return XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+    st(c, out + 0, packet, 4);
+    if (__atomic_load_n(&xinput_enabled, __ATOMIC_ACQUIRE)) {
+        st(c, out + 4, buttons, 2);
+        st(c, out + 6, lt, 1);
+        st(c, out + 7, rt, 1);
+        st(c, out + 8, (uint16_t)lx, 2);
+        st(c, out + 10, (uint16_t)ly, 2);
+        st(c, out + 12, (uint16_t)rx, 2);
+        st(c, out + 14, (uint16_t)ry, 2);
+    } else {
+        memset(G(out + 4), 0, 12);
+    }
+    return XINPUT_ERROR_SUCCESS;
+}
+
+static uint32_t XInputSetState_(Ctx *c) {
+    uint32_t idx = ARG(0), vib = ARG(1);
+    if (!vib) return XINPUT_ERROR_BAD_ARGUMENTS;
+    if (!input_gamepad_connected(idx)) return XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+    uint16_t left = 0, right = 0;
+    if (__atomic_load_n(&xinput_enabled, __ATOMIC_ACQUIRE)) {
+        left = (uint16_t)ld(c, vib + 0, 2);
+        right = (uint16_t)ld(c, vib + 2, 2);
+    }
+    return input_gamepad_set_rumble(idx, left, right) ? XINPUT_ERROR_SUCCESS : XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+}
+
+static uint32_t XInputGetCapabilities_(Ctx *c) {
+    uint32_t idx = ARG(0), caps = ARG(2);
+    if (!caps) return XINPUT_ERROR_BAD_ARGUMENTS;
+    if (!input_gamepad_connected(idx)) return XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+    memset(G(caps), 0, 20);
+    st(c, caps + 0, 1, 1);           // XINPUT_DEVTYPE_GAMEPAD
+    st(c, caps + 1, 1, 1);           // XINPUT_DEVSUBTYPE_GAMEPAD
+    st(c, caps + 2, 0, 2);           // Flags
+    st(c, caps + 4, 0xf3ffu, 2);     // Gamepad.wButtons (all 14 standard XInput buttons)
+    st(c, caps + 6, 0xffu, 1);       // Gamepad.bLeftTrigger
+    st(c, caps + 7, 0xffu, 1);       // Gamepad.bRightTrigger
+    st(c, caps + 8, 0xffc0u, 2);     // Gamepad.sThumbLX resolution mask
+    st(c, caps + 10, 0xffc0u, 2);    // Gamepad.sThumbLY
+    st(c, caps + 12, 0xffc0u, 2);    // Gamepad.sThumbRX
+    st(c, caps + 14, 0xffc0u, 2);    // Gamepad.sThumbRY
+    st(c, caps + 16, 0xff00u, 2);    // Vibration.wLeftMotorSpeed
+    st(c, caps + 18, 0xff00u, 2);    // Vibration.wRightMotorSpeed
+    return XINPUT_ERROR_SUCCESS;
+}
+
+static uint32_t XInputEnable_(Ctx *c) {
+    int on = ARG(0) != 0;
+    __atomic_store_n(&xinput_enabled, on, __ATOMIC_RELEASE);
+    if (!on) {
+        for (uint32_t i = 0; i < 4; i++) input_gamepad_set_rumble(i, 0, 0);
+    }
+    return XINPUT_ERROR_SUCCESS;
+}
+
+static uint32_t XInputGetDSoundAudioDeviceGuids_(Ctx *c) {
+    uint32_t idx = ARG(0), render = ARG(1), capture = ARG(2);
+    if (!input_gamepad_connected(idx)) return XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+    if (render) memset(G(render), 0, 16);
+    if (capture) memset(G(capture), 0, 16);
+    return XINPUT_ERROR_SUCCESS;
+}
+
+static uint32_t XInputGetBatteryInformation_(Ctx *c) {
+    uint32_t idx = ARG(0), out = ARG(2);
+    if (!out) return XINPUT_ERROR_BAD_ARGUMENTS;
+    if (!input_gamepad_connected(idx)) return XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+    st(c, out + 0, 1, 1);            // BATTERY_TYPE_WIRED
+    st(c, out + 1, 3, 1);            // BATTERY_LEVEL_FULL
+    return XINPUT_ERROR_SUCCESS;
+}
+
+#include "chapter.inc"
+#include "lua_host.inc"
+
+// The 18 flat exports, from one list so the two DLL names cannot drift apart: STEAM_EXPORTS(X) expands into the
+// steam_api.dll table and again into common.dll's (nargs < 0: cdecl, the caller pops its arguments; every call site in
+// the GOG exe cleans up its own stack, tools/recomp/verify_common_imports.py).
+#define STEAM_EXPORTS(X) \
+    X(SteamAPI_RestartAppIfNecessary, -1) X(SteamAPI_Init, -1) X(SteamAPI_Shutdown, -1) X(SteamAPI_RunCallbacks, -1) \
+    X(SteamAPI_RegisterCallback, -1) X(SteamAPI_UnregisterCallback, -1) X(SteamAPI_RegisterCallResult, -1) \
+    X(SteamAPI_UnregisterCallResult, -1) \
+    X(SteamUser, -1) X(SteamClient, -1) X(SteamFriends, -1) X(SteamApps, -1) X(SteamUtils, -1) X(SteamUserStats, -1) \
+    X(SteamRemoteStorage, -1) X(SteamMatchmaking, -1) X(SteamMatchmakingServers, -1) X(SteamNetworking, -1)
+// msacm32: FMOD's ACM decoder module (mafia2.exe 0x0077e72d/0x0077eefb; arg counts counted at the call sites:
+// 5-push FormatSuggest 0x77e9fc, 7-push StreamOpen 0x77ea1c, 4-push StreamSize 0x77ea53, 3-push Convert
+// 0x77eff5 / Unprepare 0x77f00b). The port has no ACM codec behind it, so the answers are the real machine's
+// "no codec" codes: the guest's own error handling runs, nothing is silent.
+#define ACM_IMPL(name, r) static uint32_t name##_(Ctx *c) { (void)c; \
+    static int once; if (!once) { once = 1; rn_log("msacm: %s -> no codec (%s)", #name, #r); } return r; }
+ACM_IMPL(acmFormatSuggest, 512)             // ACMERR_NOTPOSSIBLE: cannot suggest a conversion
+ACM_IMPL(acmStreamOpen, 512)                // ACMERR_NOTPOSSIBLE: no codec for the format
+ACM_IMPL(acmStreamSize, 5)                  // MMSYSERR_INVALHANDLE: no stream was opened
+ACM_IMPL(acmStreamPrepareHeader, 5)
+ACM_IMPL(acmStreamConvert, 5)
+ACM_IMPL(acmStreamUnprepareHeader, 5)
+#undef ACM_IMPL
+// d3dx9_42: the shader cache (ShaderCache[NV__].sc) covers every shipped draw; these two are the HLSL fallback
+// for a cache miss (D3DXCompileShader site 0x17b400e pushes 10 args; Disassemble 0x17a1c71/0x17b42ff are cdecl
+// with 4/2 pushes: the caller cleans up). There is no HLSL compiler in the host, so the honest answer is E_FAIL
+// with no out-pointer writes; both callers test the HRESULT and free their buffers on failure.
+static uint32_t d3dx_unavail(Ctx *c, const char *name) {
+    static int once;
+    if (!once) { once = 1; rn_log("d3dx9: %s unavailable (no HLSL compiler; the shader cache covers the game)", name); }
+    return 0x80004005u;                                             // E_FAIL
+}
+static uint32_t D3DXCompileShader_(Ctx *c) { (void)c; return d3dx_unavail(c, "D3DXCompileShader"); }
+static uint32_t D3DXDisassembleShader_(Ctx *c) { (void)c; return d3dx_unavail(c, "D3DXDisassembleShader"); }
+#define S(name, n) {"steam_api.dll", #name, n, name##_},
+#define SC(name, n) {"common.dll", #name, n, name##_},
+const Api mafia_apis[] = {
+    STEAM_EXPORTS(S)
+    STEAM_EXPORTS(SC)
+    {"steam_api.dll", "ISteamUser::2", 1, ISteamUser_GetSteamID_},
+    {"steam_api.dll", "ISteamClient::21", 1, ISteamClient_SetWarningMessageHook_},
+#define SA(i, s, p, k, a, fn) {"steam_api.dll", #i "::" #s, p, i##_##s##_},
+    STEAM_SHIM_SLOTS(SA)
+    {"steam_api.dll", "ISteamApps::6", 1, ISteamApps_BIsDlc_},
+    {"steam_api.dll", "ISteamApps::7", 1, ISteamApps_BIsDlc_},
+    {"steam_api.dll", "ISteamUserStats::0", 0, ISteamUserStats_RequestCurrentStats_},
+    {"steam_api.dll", "ISteamUserStats::7", 1, ISteamUserStats_SetAchievement_},
+    {"steam_api.dll", "ISteamUserStats::10", 0, ISteamUserStats_StoreStats_},
+    {"steam_api.dll", "ISteamUserStats::12", 2, ISteamUserStats_GetAchievementDisplayAttribute_},
+    {"steam_api.dll", "ISteamUserStats::14", 2, ISteamUserStats_RequestUserStats_},
+    {"steam_api.dll", "ISteamClient::5", 3, ISteamClient_GetISteamUser_},
+    {"steam_api.dll", "ISteamClient::8", 3, ISteamClient_GetISteamFriends_},
+    {"steam_api.dll", "ISteamClient::9", 2, ISteamClient_GetISteamUtils_},
+    {"steam_api.dll", "ISteamClient::10", 3, ISteamClient_GetISteamMatchmaking_},
+    {"steam_api.dll", "ISteamClient::12", 3, ISteamClient_GetISteamMatchmakingServers_},
+    {"steam_api.dll", "ISteamClient::14", 3, ISteamClient_GetISteamUserStats_},
+    {"steam_api.dll", "ISteamClient::16", 3, ISteamClient_GetISteamApps_},
+    {"steam_api.dll", "ISteamClient::17", 3, ISteamClient_GetISteamNetworking_},
+    {"steam_api.dll", "ISteamClient::18", 3, ISteamClient_GetISteamRemoteStorage_},
+    {"wtsapi32.dll", "WTSRegisterSessionNotification", 2, WTSRegisterSessionNotification_},
+    {"wtsapi32.dll", "WTSUnRegisterSessionNotification", 1, WTSUnRegisterSessionNotification_},
+    {"msacm32.dll", "acmFormatSuggest", 5, acmFormatSuggest_},
+    {"msacm32.dll", "acmStreamOpen", 8, acmStreamOpen_}, {"msacm32.dll", "acmStreamSize", 4, acmStreamSize_},
+    {"msacm32.dll", "acmStreamPrepareHeader", 3, acmStreamPrepareHeader_}, {"msacm32.dll", "acmStreamConvert", 3, acmStreamConvert_},
+    {"msacm32.dll", "acmStreamUnprepareHeader", 3, acmStreamUnprepareHeader_},
+    {"d3dx9_42.dll", "D3DXCompileShader", -10, D3DXCompileShader_},
+    {"d3dx9_42.dll", "D3DXDisassembleShader", -4, D3DXDisassembleShader_},
+    {"userenv.dll", "CreateEnvironmentBlock", 3, CreateEnvironmentBlock_},
+    {"userenv.dll", "DestroyEnvironmentBlock", 1, DestroyEnvironmentBlock_},
+    {"userenv.dll", "GetUserProfileDirectoryA", 3, GetUserProfileDirectoryA_},
+    {"iphlpapi.dll", "GetAdaptersInfo", 2, GetAdaptersInfo_},
+#define CU(name, n) {"cudart32_30_9.dll", #name, n, name##_}
+    {"cudart32_30_9.dll", "__cudaRegisterFatBinary", 1, cudaRegisterFatBinary_},
+    {"cudart32_30_9.dll", "__cudaUnregisterFatBinary", 1, cudaOk_}, {"cudart32_30_9.dll", "__cudaRegisterFunction", 10, cudaRegisterFunction_},
+    {"cudart32_30_9.dll", "__cudaRegisterVar", 8, cudaRegisterSym_}, {"cudart32_30_9.dll", "__cudaRegisterTexture", 7, cudaRegisterSym_},
+    {"cudart32_30_9.dll", "__cudaRegisterShared", 2, cudaOk_}, CU(cudaCreateChannelDesc, 6), CU(cudaGetLastError, 0),
+    CU(cudaBindTexture, 5), CU(cudaUnbindTexture, 1), CU(cudaMemcpyToSymbolAsync, 6), CU(cudaSetupArgument, 3), CU(cudaLaunch, 1),
+    CU(cudaConfigureCall, 8), CU(cudaMemset, 3), CU(cudaMallocHost, 2), CU(cudaMalloc, 2), CU(cudaFreeHost, 1), CU(cudaFree, 1),
+    CU(cudaEventSynchronize, 1), CU(cudaEventElapsedTime, 3), CU(cudaEventQuery, 1), CU(cudaEventRecord, 2), CU(cudaEventCreate, 1),
+    CU(cudaGetDeviceProperties, 2), CU(cudaMemcpyAsync, 5), CU(cudaThreadSynchronize, 0), CU(cudaMemcpy, 4),
+    {"physxdevice.dll", "physxDevInit", 0, physxDevInit_}, {"physxdevice.dll", "physxDevClose", 0, physxDevClose_},
+    {"physxdevice.dll", "physxDevGetHwSelection", -2, physxDevGetHwSelection_},
+    {"physxdevice.dll", "physxDevGet", -1, physxDevGet_}, {"physxdevice.dll", "physxDevGetCudaOrdinal", -2, physxDevGetCudaOrdinal_},
+    {"nvapi.dll", "nvapi_QueryInterface", -1, nvapi_QueryInterface_}, {"nvapi.dll", "NvAPI_Initialize", 0, NvAPI_Initialize_},
+    {"nvcuda.dll", "cuInit", 1, cuInit_}, {"nvcuda.dll", "cuDeviceGetCount", 1, cuDeviceGetCount_},
+    {"nvcuda.dll", "cuDeviceGet", 2, cuDeviceGet_}, {"nvcuda.dll", "cuCtxCreate", 3, cuCtxCreate_},
+    {"nvcuda.dll", "cuCtxDetach", 1, cuCtxDetach_}, {"nvcuda.dll", "cuDeviceGetProperties", 2, cuStubOk_},
+    {"nvcuda.dll", "cuDeviceGetAttribute", 3, cuStubOk_}, {"nvcuda.dll", "cuDeviceComputeCapability", 3, cuStubOk_},
+    {"nvcuda.dll", "cuDeviceTotalMem", 2, cuStubOk_}, {"nvcuda.dll", "cuDeviceGetName", 3, cuStubOk_},
+    {"version.dll", "GetFileVersionInfoSizeA", 2, GetFileVersionInfoSizeA_},
+    {"version.dll", "GetFileVersionInfoA", 4, GetFileVersionInfoA_}, {"version.dll", "VerQueryValueA", 4, VerQueryValueA_},
+    {"xinput1_3.dll", "#2", 2, XInputGetState_}, {"xinput1_3.dll", "#3", 2, XInputSetState_},
+    {"xinput1_3.dll", "#4", 3, XInputGetCapabilities_}, {"xinput1_3.dll", "#5", 1, XInputEnable_},
+    {"xinput1_3.dll", "XInputGetState", 2, XInputGetState_}, {"xinput1_3.dll", "XInputSetState", 2, XInputSetState_},
+    {"xinput1_3.dll", "XInputGetCapabilities", 3, XInputGetCapabilities_}, {"xinput1_3.dll", "XInputEnable", 1, XInputEnable_},
+    {"xinput1_3.dll", "XInputGetDSoundAudioDeviceGuids", 3, XInputGetDSoundAudioDeviceGuids_},
+    {"xinput1_3.dll", "XInputGetBatteryInformation", 3, XInputGetBatteryInformation_},
+    {"rn", "chapter_post", 1, chapter_post_},           // host/chapter.inc: RN_CHAPTER (GameCtl +0xa4)
+    {"rn", "mission_filllist", 1, mission_filllist_},   // host/chapter.inc: native LoadMission (menu.mission.filllist)
+    {"rn", "menu_visibility", 1, menu_visibility_},
+    {"rn", "apex_option", 1, apex_option_},             // host/chapter.inc: Options APEX PhysX, restart-pending for Quick Resume
+    {"rn", "menu_bind_kb", 0, menu_bind_kb_},           // host/chapter.inc: full keyboard menu bindings (Arrows+WASD/Enter+Space/Esc+Backspace)
+};
+const int mafia_api_count = sizeof mafia_apis / sizeof mafia_apis[0];

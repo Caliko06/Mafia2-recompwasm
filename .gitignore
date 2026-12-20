@@ -1,0 +1,18 @@
+# Everything the build makes, and everything that comes from a game install
+build/
+.downloads/
+*.exe
+*.dll
+*.sds
+*.bik
+*.bkm
+*.wasm
+*.pack
+*.rnsnap
+# Local configuration and private lists: never tracked
+tools/local.env
+private/
+.DS_Store
+__pycache__/
+node_modules/
+target/

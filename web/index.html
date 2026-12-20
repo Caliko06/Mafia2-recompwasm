@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<title>Mafia II in the browser</title>
+<meta name="description" content="Mafia II lifted from 10 x86 PE binaries to WebAssembly and WebGPU. Runs in a browser tab with Quick Save and controller support. No emulator.">
+<meta name="author" content="Angel Miranda (@Caliko06)">
+<link rel="author" href="https://angelmiranda.dev/">
+<link rel="canonical" href="https://mafia2.cc/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Mafia II in the browser">
+<meta property="og:title" content="Mafia II in the browser">
+<meta property="og:description" content="Mafia II lifted from 10 x86 PE binaries to WebAssembly and WebGPU. Runs in a browser tab with Quick Save and controller support. No emulator.">
+<meta property="og:url" content="https://mafia2.cc/">
+<meta property="og:image" content="https://mafia2.cc/og/mafia2.webp">
+<meta property="og:image:type" content="image/webp">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Vito Scaletta in a burning office in Chinatown: a frame of Mafia II running in a browser tab">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Mafia II in the browser">
+<meta name="twitter:description" content="Mafia II lifted from 10 x86 PE binaries to WebAssembly and WebGPU. Runs in a browser tab with Quick Save and controller support. No emulator.">
+<meta name="twitter:image" content="https://mafia2.cc/og/mafia2.webp">
+<meta name="twitter:image:alt" content="Vito Scaletta in a burning office in Chinatown: a frame of Mafia II running in a browser tab">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"VideoGame","name":"Mafia II in the browser","url":"https://mafia2.cc/","description":"Mafia II lifted from 10 x86 PE binaries to WebAssembly and WebGPU. Runs in a browser tab with Quick Save and controller support. No emulator.","image":"https://mafia2.cc/og/mafia2.webp","gamePlatform":["Web browser","WebAssembly","WebGPU"],"applicationCategory":"Game","operatingSystem":"Windows, macOS, Linux, ChromeOS","playMode":"SinglePlayer","inLanguage":"en","author":{"@type":"Person","@id":"https://angelmiranda.dev/#person","name":"Angel Miranda","alternateName":"Caliko06","url":"https://angelmiranda.dev/"}}</script>
+<style>
+  * { box-sizing:border-box }
+  :root {
+    --ink:#ece3d0; --ink-2:#a89f8d; --ink-3:#6c655a; --line:rgba(236,227,208,.18); --bg:#000; --warn:#b4463a;
+    --serif:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;
+    --mono:ui-monospace,SFMono-Regular,Menlo,monospace;
+  }
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:var(--bg); color:#cfd3da; font:11px/1.3 var(--mono) }
+  body { display:flex; flex-direction:column; -webkit-user-select:none; user-select:none }
+  main { flex:1; min-height:0; display:grid; place-items:center; position:relative; background:#000; container-type:size }
+  canvas { display:block; width:min(100cqw, calc(100cqh * var(--ar, 1.777778))); height:min(100cqh, calc(100cqw / var(--ar, 1.777778))); background:#000 }
+  canvas:focus { outline:none }
+  main > canvas { grid-area:1 / 1 }
+  canvas.view { pointer-events:none }   /* the picture after a GPU device was replaced, over #screen (web/gpu_worker.js) */
+  canvas.locked { cursor:none }
+  /* Bullet time (B, web/input.js): the world drains to a cold newsreel grade and the frame edges darken, eased like the clock. */
+  #screen { transition:opacity 260ms ease-out, filter 180ms ease-out }
+  html.booting #screen { opacity:0 }
+  @keyframes rn-settle-in { from { opacity:.58 } to { opacity:1 } }
+  #screen.settle-fade { animation:rn-settle-in 220ms ease-out }
+  main::after { content:""; position:absolute; inset:0; pointer-events:none; opacity:0; transition:opacity 180ms ease-out;
+                background:radial-gradient(ellipse 75% 70% at 50% 50%, rgba(0,0,0,0) 55%, rgba(8,6,4,.55) 100%) }
+  .bullet canvas { filter:saturate(.28) contrast(1.14) brightness(.97) sepia(.18) }
+  .bullet main::after { opacity:1 }
+  /* Fast-forward (N): a newsreel-style mark, nothing over the picture itself. */
+  main::before { content:"\25B8\25B8  2\00D7"; position:absolute; top:18px; right:22px; z-index:1; pointer-events:none; opacity:0;
+                 color:var(--ink); font:600 15px/1 var(--serif); letter-spacing:.12em; text-shadow:0 1px 3px rgba(0,0,0,.8);
+                 transition:opacity 180ms ease-out }
+  .ffwd main::before { opacity:.85 }
+
+  /* Title card: the game's own Loading layout (gui.sds ScreenLayouts/Loading) until the game draws, then errors.
+     Every layer is the game's data, built by tools/site/loading_assets.py into ui/ on R2 (never in git): skyline
+     (background.dds, stretched to the screen as the layout does), black vignette, bottom gradient at 69.72% x 30.22%,
+     the record (LoadingScreen_Animated.dds, turning once every 2 s as measured on the game's render) and "Loading...".
+     The quote and the telemetry are drawn in the game's CREAMPUF bitmap font by boot.js. 16:9 box, as the game draws. */
+  #card { position:fixed; inset:0; z-index:40; display:grid; place-items:center; padding:24px 16px; background:#000;
+          color:var(--ink); font-family:var(--serif); cursor:pointer; outline:none; transition:opacity 240ms ease-out }
+  #card[data-state="ready"] { background:transparent }
+  #card[data-state="gone"] { opacity:0; pointer-events:none }
+  #card[data-state="error"] { cursor:default; background:#000 }
+  .box16 { position:absolute; left:50%; top:50%; width:min(100vw, calc(100vh * 16 / 9)); aspect-ratio:16 / 9;
+           transform:translate(-50%, -50%); pointer-events:none }
+  #card .boot img { position:absolute; display:block }
+  #card .boot .sky, #card .boot .vig { left:0; top:0; width:100%; height:100% }
+  #card .boot .grad { left:0; top:69.72%; width:100%; height:30.22% }
+  #card .boot .disc { left:85.26%; top:7.04%; width:6.72%; height:auto; animation:rn-disc 2s linear infinite }
+  #card .boot .word { left:85.83%; top:16.48%; width:6.51%; height:auto }
+  #card .boot .quote { position:absolute; inset:0; width:100%; height:100%; background:transparent }
+  @keyframes rn-disc { to { transform:rotate(360deg) } }
+  #card:not([data-state="loading"]):not([data-state="starting"]) .boot, #card.byo .boot { display:none }
+  /* Telemetry: what the boot is waiting on (engine download, compile, game data), in the game's font, with a hairline
+     bar in the record label's red. Over the loading screen, and over the game whenever it stops drawing to wait on data. */
+  #tele { position:fixed; z-index:41; opacity:0; transition:opacity 200ms ease-out }
+  #tele.on { opacity:1 }
+  /* Shader/world compile gate: game-styled status while the renderer waits for a burst of new pipelines. It sits over
+     the last clean frame (or the title card) and fades out after the first clean frame, never over a half-drawn world. */
+  #worldLoad { position:fixed; left:50%; bottom:9%; z-index:25; transform:translate(-50%, 8px); opacity:0; pointer-events:none;
+               display:flex; align-items:center; gap:12px; padding:10px 46px; color:var(--ink);
+               background:linear-gradient(90deg, transparent, rgba(0,0,0,.74) 18%, rgba(0,0,0,.74) 82%, transparent);
+               font:600 12px/1.2 var(--serif); letter-spacing:.2em; text-transform:uppercase; text-shadow:0 1px 2px #000;
+               transition:opacity 200ms ease-out, transform 200ms ease-out }
+  #worldLoad.on { opacity:1; transform:translate(-50%, 0) }
+  #worldLoad .spin { width:10px; height:10px; flex:none; border:1px solid rgba(236,227,208,.35); border-top-color:var(--ink);
+                     border-radius:50%; animation:rn-spin .8s linear infinite }
+  @keyframes rn-spin { to { transform:rotate(360deg) } }
+  #tele canvas { position:absolute; inset:0; width:100%; height:100%; background:transparent }
+  #tele .track { position:absolute; left:11.665%; width:76.67%; top:92.2%; height:max(2px, .22%); background:rgba(196,196,196,.16); overflow:hidden }
+  #tele .fill { position:absolute; inset:0; background:#d61823; transform-origin:0 50%; transform:scaleX(0); transition:transform 220ms linear }
+  #tele .fill.sweep { width:22%; transition:none }
+  #card .stack { position:relative; display:flex; flex-direction:column; align-items:center; gap:22px; width:min(560px, 100%); text-align:center }
+  #card .err { display:none; flex-direction:column; align-items:center; gap:14px }
+  #byo { display:flex; flex-direction:column; align-items:center; gap:12px }
+  #byo p { margin:0; max-width:46ch; font-size:15px; line-height:1.5; color:var(--ink-2) }
+  #byo button { padding:10px 20px; border:1px solid var(--line); background:transparent; color:var(--ink); font:inherit; cursor:pointer;
+                transition:transform 120ms ease-out, border-color 160ms ease-out }
+  #byo button:hover, #byo button:focus-visible { border-color:var(--ink); outline:none }
+  #byo button:active { transform:scale(0.97) }
+  #card[data-state="error"] #byo { display:none }
+  #card[data-state="error"] .err { display:flex }
+  #card .err h2 { margin:0; font-weight:400; font-size:22px; color:var(--ink) }
+  #card .err p { margin:0; max-width:44ch; font-size:15px; line-height:1.5; color:var(--ink-2) }
+  #card .err .code { font-size:12px; letter-spacing:.12em; text-transform:uppercase; color:var(--ink-3) }
+  #card .err .row { display:flex; gap:12px; flex-wrap:wrap; justify-content:center }
+  #card .err button { padding:10px 20px; border:1px solid var(--line); background:transparent; color:var(--ink); font:inherit; font-size:14px;
+                      letter-spacing:.16em; text-transform:uppercase; cursor:pointer; transition:transform 120ms ease-out, border-color 160ms ease-out }
+  #card .err button:hover, #card .err button:focus-visible { border-color:var(--ink); outline:none }
+  #card .err button:active { transform:scale(0.97) }
+  #card .err button.primary { border-color:var(--warn) }
+  /* Toast: game-styled one-liners for shell hooks (rnShell.toast), e.g. Quick Resume. */
+  #toast { position:fixed; left:50%; bottom:48px; z-index:45; transform:translate(-50%, 8px); opacity:0; pointer-events:none;
+           padding:10px 22px; background:rgba(0,0,0,.72); border-top:1px solid var(--line); border-bottom:1px solid var(--line);
+           color:var(--ink); font:italic 15px/1.3 var(--serif); letter-spacing:.03em; transition:opacity 200ms ease-out, transform 200ms ease-out }
+  #toast.on { opacity:1; transform:translate(-50%, 0) }
+  body.card-up .notice { display:none }
+
+  /* Slim HUD always on (maintainer 2026-12-14: fps, log download); engineer selects and help only with ?dev=1 or Ctrl+Shift+`. */
+  .notice { position:fixed; top:10px; left:50%; transform:translateX(-50%); z-index:20; pointer-events:none; padding:6px 12px; background:rgba(0,0,0,.78); border-top:1px solid var(--line); border-bottom:1px solid var(--line); color:var(--ink); font:italic 14px var(--serif) }
+  #bar { height:24px; flex:none; display:none; align-items:center; gap:8px; padding:0 10px; background:linear-gradient(180deg,#121114 0%,#090a0d 100%); border-top:1px solid #242126; color:#8b949e; white-space:nowrap; overflow:hidden }
+  body:not(.card-up) #bar { display:flex }   /* slim HUD (fps, telemetry, fs, diag, log) for the maintainer, also in full screen */
+  body:not(.dev) #bar select, body:not(.dev) #helpToggle { display:none }   /* engineer selects stay behind ?dev=1 */
+  #bar .tag { color:#f0e9df; font-weight:700; letter-spacing:.06em; text-transform:uppercase }
+  #bar .tag b { color:#d64535 }
+  #status { color:#7ee787; font-weight:600 }
+  #status[data-state="stop"] { color:#f85149 }
+  #fpsPill { padding:1px 6px; border-radius:3px; background:#14171d; border:1px solid #262930; color:#8b949e; font-weight:600 }
+  #fpsPill[data-tier="hi"] { color:#7ee787; border-color:#23462d }
+  #fpsPill[data-tier="mid"] { color:#e3b341; border-color:#4b3d1a }
+  #fpsPill[data-tier="lo"] { color:#f85149; border-color:#4d2323 }
+  #telem { flex:1; overflow:hidden; text-overflow:ellipsis; color:#7d8594 }
+  #bar button, #bar select { background:#111318; border:1px solid #2a2d35; color:#c9d1d9; font:inherit; padding:1px 5px; cursor:pointer; border-radius:2px }
+  #bar button:hover, #bar select:hover { color:#fff; border-color:#525866 }
+  #bar button.accent { border-color:#5b2824; color:#f2c6bf }
+  #bar button.accent:hover { border-color:#c93b2b; color:#fff }
+  #helpPopover { position:fixed; right:10px; bottom:32px; z-index:30; width:300px; padding:10px 12px; background:rgba(12,12,15,.96); border:1px solid #353038; border-top:2px solid #c93b2b; color:#d0d6df; display:none; box-shadow:0 10px 30px rgba(0,0,0,.7) }
+  body.dev #helpPopover.open { display:block }
+  #helpPopover h3 { margin:0 0 6px; font-size:11px; text-transform:uppercase; letter-spacing:.08em; color:#f0e9df }
+  #helpPopover dl { margin:0; display:grid; grid-template-columns:auto 1fr; gap:3px 10px }
+  #helpPopover dt { color:#e5a95a; font-weight:600 }
+  #helpPopover dd { margin:0; color:#b3bcc9 }
+  #logDrawer { position:fixed; left:0; right:0; bottom:24px; height:28vh; background:rgba(9,10,13,.95); border-top:1px solid #262930; display:none; -webkit-user-select:text; user-select:text }
+  #logDrawer.open { display:block }
+  #log { margin:0; height:100%; padding:8px 10px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; color:#c9d1d9; font:11px/1.4 var(--mono) }
+  body.nohud #bar, body.nohud #logDrawer, body.nohud #helpPopover { display:none }
+
+  /* Save States drawer (F6): Mafia II serif/cream aesthetic, whole-machine OPFS snapshots + live WebGPU thumbnails. */
+  #snapDrawer { position:fixed; inset:0; z-index:45; display:none; place-items:center; padding:24px; background:rgba(0,0,0,.78);
+                backdrop-filter:blur(6px); -webkit-backdrop-filter:blur(6px); color:var(--ink); font-family:var(--serif) }
+  #snapDrawer.open { display:grid }
+  #snapPanel { width:min(860px, 100%); max-height:calc(100vh - 64px); display:flex; flex-direction:column; gap:14px; padding:20px 22px;
+               background:linear-gradient(180deg, #141216 0%, #0b0a0d 100%); border:1px solid var(--line); border-top:2px solid #c93b2b;
+               box-shadow:0 24px 64px rgba(0,0,0,.85); overflow:auto }
+  #snapHead { display:flex; align-items:center; gap:12px; flex-wrap:wrap; border-bottom:1px solid var(--line); padding-bottom:10px }
+  #snapHead h2 { margin:0; font-weight:400; font-size:22px; letter-spacing:.14em; text-transform:uppercase; color:var(--ink) }
+  #snapHead .keys { margin-right:auto; font:11px/1.3 var(--mono); color:var(--ink-2) }
+  #snapHead label { display:inline-flex; align-items:center; gap:6px; font:11px/1.3 var(--mono); color:var(--ink-2); cursor:pointer }
+  #snapHead input[type="checkbox"] { accent-color:#c93b2b; cursor:pointer }
+  #snapClose { background:transparent; border:1px solid var(--line); color:var(--ink); font:13px/1 var(--mono); padding:5px 10px; cursor:pointer }
+  #snapClose:hover { border-color:var(--ink) }
+  #snapGrid { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:12px }
+  .snapCard { display:flex; flex-direction:column; gap:8px; padding:10px; background:rgba(255,255,255,.025); border:1px solid var(--line) }
+  .snapCard.stale { border-color:rgba(180,70,58,.45) }
+  .snapThumb { aspect-ratio:16/9; background:#070709; border:1px solid rgba(255,255,255,.08); display:grid; place-items:center; overflow:hidden; position:relative }
+  .snapThumb img { width:100%; height:100%; object-fit:cover; display:block }
+  .snapThumb span { font:italic 13px var(--serif); color:var(--ink-3) }
+  .snapThumb .badge { position:absolute; top:6px; right:6px; padding:2px 6px; background:rgba(0,0,0,.78); border:1px solid var(--line);
+                      font:10px/1.2 var(--mono); color:var(--ink-2); text-transform:uppercase }
+  .snapMeta { display:flex; justify-content:space-between; align-items:baseline; gap:8px }
+  .snapMeta strong { font-weight:400; font-size:15px; letter-spacing:.04em; color:var(--ink) }
+  .snapMeta small { font:11px/1.2 var(--mono); color:var(--ink-2) }
+  .snapActions { display:flex; gap:6px }
+  .snapActions button { flex:1; padding:6px 8px; background:transparent; border:1px solid var(--line); color:var(--ink);
+                        font:11px/1.2 var(--mono); text-transform:uppercase; letter-spacing:.08em; cursor:pointer }
+  .snapActions button:hover:not(:disabled) { border-color:var(--ink); background:rgba(236,227,208,.07) }
+  .snapActions button.primary { border-color:rgba(201,59,43,.65); color:#f2c6bf }
+  .snapActions button.primary:hover:not(:disabled) { border-color:#c93b2b; color:#fff }
+  .snapActions button:disabled { opacity:.38; cursor:default }
+  .snapActions button.del { flex:0 0 auto; padding:6px 9px; color:var(--ink-3) }
+
+  @media (prefers-reduced-motion: reduce) {
+    #card, #card .err button, #toast, canvas, #screen, #worldLoad, main::after, main::before { transition:none }
+    #card .err button:active { transform:none }
+    #card .boot .disc, #worldLoad .spin { animation:none }
+    #screen.settle-fade { animation:none }
+    #tele, #tele .fill { transition:none }
+  }
+</style>
+<main>
+  <canvas id="screen" tabindex="0" width="1280" height="720" aria-label="Mafia II"></canvas>
+</main>
+<div id="card" data-state="loading" role="dialog" aria-modal="true" aria-label="Mafia II" tabindex="-1">
+  <div class="boot box16" aria-hidden="true"><img class="sky" src="/ui/skyline.png" alt=""><img class="vig" src="/ui/vignette.png" alt=""><img class="grad" src="/ui/gradient.png" alt=""><canvas class="quote"></canvas><img class="disc" src="/ui/disc.png" alt=""><img class="word" src="/ui/loading.png" alt=""></div>
+  <div class="stack">
+    <div class="err" role="alert">
+      <h2 id="errTitle">Mafia II stopped</h2>
+      <p id="errBody">Something went wrong while running the game.</p>
+      <span class="code" id="errCode"></span>
+      <div class="row">
+        <button class="primary" id="errReload" type="button">Restart</button>
+        <button id="errQuickLoad" type="button" hidden>Quick Load (F9)</button>
+        <button id="errReport" type="button">Save error report</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="tele" class="box16" aria-hidden="true"><canvas></canvas><div class="track"><div class="fill"></div></div></div>
+<div id="worldLoad" aria-live="polite" aria-hidden="true"><span class="spin" aria-hidden="true"></span><span class="wlText">Preparing world · compiling shaders</span></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<footer id="bar">
+  <span class="tag">Mafia <b>II</b></span>
+  <output id="status">init</output>
+  <span id="fpsPill">-- fps</span>
+  <span id="telem"></span>
+  <select id="chapterSel" title="Jump to chapter, Continue Save, or Official Benchmark (F7; live in-game without reload)">
+    <option value="">Play / Menu</option>
+    <option value="continue">Continue Save</option>
+    <option value="bench">Official Benchmark</option>
+    <option value="1">Ch 1 · Old Country</option>
+    <option value="2">Ch 2 · Home Sweet Home</option>
+    <option value="3">Ch 3 · Enemy of the State</option>
+    <option value="4">Ch 4 · Murphy's Law</option>
+    <option value="5">Ch 5 · The Buzzsaw</option>
+    <option value="6">Ch 6 · Time Well Spent</option>
+    <option value="7">Ch 7 · In Loving Memory</option>
+    <option value="8">Ch 8 · The Wild Ones</option>
+    <option value="9">Ch 9 · Balls and Beans</option>
+    <option value="10">Ch 10 · Room Service</option>
+    <option value="11">Ch 11 · A Friend of Ours</option>
+    <option value="12">Ch 12 · Sea Gift</option>
+    <option value="13">Ch 13 · Exit the Dragon</option>
+    <option value="14">Ch 14 · Stairway to Heaven</option>
+    <option value="15">Ch 15 · Per Aspera Ad Astra</option>
+  </select>
+  <select id="presetSel" title="Preset: Quality = 1080p, SMAA, 16x AF; Performance = 720p, AA off, 4x AF, smaller file cache (8 GB machines, integrated GPUs)">
+    <option value="">Quality · 1080p</option>
+    <option value="perf">Performance · 720p</option>
+  </select>
+  <select id="resSel" title="Native D3D9 render resolution (max 1080p)">
+    <option value="">1080p</option>
+    <option value="720p">720p</option>
+  </select>
+  <select id="aaSel" title="Edge Anti-Aliasing (SMAA 1x or FXAA 3.11, + Area Resample)">
+    <option value="">AA SMAA</option>
+    <option value="fxaa">AA FXAA</option>
+    <option value="0">AA Off</option>
+  </select>
+  <select id="presentSel" title="WebGPU presentation pacing (default: JIT paced)">
+    <option value="jit">JIT Paced</option>
+    <option value="paced">Auto Paced</option>
+    <option value="paced120">120 Hz Paced</option>
+    <option value="immediate">Uncapped</option>
+    <option value="raf">rAF VSync</option>
+  </select>
+  <button id="helpToggle" type="button" tabindex="-1" title="Controls &amp; shortcuts">?</button>
+  <button id="padBtn" type="button" tabindex="-1" title="Controller setup, button remap (F4), and DualSense/Switch USB WebHID">pad</button>
+  <button id="savesBtn" type="button" tabindex="-1" title="Save States (F6) · F5 Quick Save · F9 Quick Load · F8 Rewind">saves</button>
+  <button id="fsToggle" type="button" tabindex="-1" class="accent" title="Fullscreen (F11)">[fs]</button>
+  <button id="diagBtn" type="button" tabindex="-1" title="Download diagnostic log &amp; telemetry JSON (F10)">diag</button>
+  <button id="logToggle" type="button" tabindex="-1">log</button>
+</footer>
+<div id="helpPopover" role="dialog" aria-label="Controls">
+  <h3>Engineer shortcuts</h3>
+  <dl>
+    <dt>F5 / F9</dt><dd>Quick Save anywhere / Quick Load</dd>
+    <dt>F6 / F8</dt><dd>Save States drawer / Rewind (opt-in)</dd>
+    <dt>Ctrl+Shift+`</dt><dd>Toggle engineer tools (or ?dev=1)</dd>
+    <dt>F7 / Chapter</dt><dd>Jump chapter in-game (no reload)</dd>
+    <dt>F10 / diag</dt><dd>Download diagnostic telemetry JSON</dd>
+    <dt>F11</dt><dd>Toggle fullscreen</dd>
+    <dt>Defaults</dt><dd>RN_GPU_QUEUED, RN_PHYSX_GPU=1, gpupace=jit; ?env= / ?gpupace=off / ?physxgpu=0 override</dd>
+  </dl>
+</div>
+<div id="snapDrawer" role="dialog" aria-modal="true" aria-label="Save States">
+  <div id="snapPanel">
+    <div id="snapHead">
+      <h2>Save States</h2>
+      <span class="keys">F5 Quick Save · F9 Quick Load · F8 Rewind</span>
+      <label title="Automatically save a rolling rewind snapshot every 45s while playing">
+        <input id="autoRewindChk" type="checkbox"> Auto-Rewind (45s)
+      </label>
+      <button id="snapClose" type="button" aria-label="Close">×</button>
+    </div>
+    <div id="snapGrid"></div>
+  </div>
+</div>
+<div id="logDrawer"><pre id="log" tabindex="0"></pre></div>
+<script src="rum.js"></script>
+<script src="smaa_ace.js"></script>
+<script src="gpu.js"></script>
+<script src="gpu_worker.js"></script>
+<script src="physx_gpu_worker.js"></script>
+<script src="gamepad_db.js"></script>
+<script src="gamepad_ui.js"></script>
+<script src="input.js"></script>
+<script src="audio.js"></script>
+<script src="byo.js"></script>
+<script src="io.js"></script>
+<script src="opfs_io.js"></script>
+<script src="snap.js"></script>
+<script src="cheats.js"></script>
+<script src="boot.js"></script>
+</html>

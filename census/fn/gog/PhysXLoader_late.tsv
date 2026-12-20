@@ -1,0 +1,5 @@
+# PhysXLoader.dll entries the static census does not list, found at run time. tools/recomp/lift_late.py
+# address	kind	evidence
+10401637	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+104016b2	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)
+10401b6d	live	return site on a thread stopped at a Ch7 street quiesce (resume m0/m1 logs, host/snap.c snap_check_stack)

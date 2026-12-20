@@ -1,0 +1,15 @@
+[package]
+name = "x2w_rs"
+version = "0.1.0"
+edition = "2021"
+description = "Direct x86-32 -> binary wasm AOT compiler (Rust port of tools/recomp/x86_to_wasm.py)"
+
+[dependencies]
+iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "instr_info"] }
+rustc-hash = "1.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = 1

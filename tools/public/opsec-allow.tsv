@@ -1,0 +1,17 @@
+# class	path	text that is not a finding there (reviewed by a person; keep each reason on the line above)
+# the guest sees one emulated Ethernet adapter with these addresses; they are constants of the port, not of a real network
+net	host/mafia.c	192.168.1.
+net	host/net.c	192.168.1.
+# generic probe addresses to pick the outgoing interface; no packet is sent
+net	tools/serve_demo.py	"192.168.0.1", "10.0.0.1", "100.100.100.100"
+# the function table of the main executable that the lifter reads
+file	census/fn/gog/mafia2_functions.tsv	bytes, over
+# a Windows profile path of the guest file system, spelled as a pattern
+path	host/files.c	C:/Users/...
+# the profile folders the guest sees: a fixed invented user called Player, the same for everybody
+path	host/win32.c	C:\\Users\\Player
+path	host/win32.c	C:\\Users\\Public
+path	host/mafia.c	C:\\Users\\Player
+# this file quotes the reviewed text of the lines above
+path	tools/public/opsec-allow.tsv	host/
+net	tools/public/opsec-allow.tsv	tools/serve_demo.py
