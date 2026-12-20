@@ -12,6 +12,18 @@ The game's 10 original PE binaries (`mafia2.exe`, six APEX modules, `PhysXCore.d
 |---|---|
 | ![Driving a convertible through Chinatown, in a Chrome tab](docs/img/browser-chinatown-drive.webp) | ![Night traffic in the snow, in a Chrome tab](docs/img/browser-snow-drive.webp) |
 
+### Combat
+
+Frames from screen recordings of the game in Chrome, cropped below the address bar.
+
+![Joe and Vito open fire in a doorway, with the page's live log under the game](docs/img/combat-doorway-log.webp)
+
+*The page's log panel is open under the game.*
+
+| | | |
+|---|---|---|
+| ![Shotgun blast on the red stairs](docs/img/combat-stairs-shotgun.webp) | ![Vito aims at burning police cars in Chinatown](docs/img/combat-chinatown-police.webp) | ![Close-range gunfight in a courtyard](docs/img/combat-courtyard.webp) |
+
 ![Vito in a burning office in Chinatown, running in a browser tab](docs/img/vito-office.webp)
 
 ## How the pipeline fits together
