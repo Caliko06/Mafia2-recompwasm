@@ -1,4 +1,5 @@
-// The black book: in-game cheats, opened with F1 (or ` , or both sticks clicked on a pad). Every entry is a chunk for
+// The black book: in-game cheats, opened with the "Cheats" button, a key the player picks (F1, or ` until they pick one) or
+// both sticks clicked on a pad. Other modules open it with rnCheats {open, close, toggle, getKey, setKey, resetKey}. Every entry is a chunk for
 // the engine's own Lua VM (host/lua_host.inc), so the game's scripts do the work, not memory pokes.
 'use strict';
 (() => {
@@ -104,14 +105,89 @@
 #book li.on span { color:#d9a441 }
 #book footer { padding:14px 40px 0; min-height:52px; font-size:14px; font-style:italic; color:var(--ink-2) }
 #book footer small { display:block; margin-top:6px; font-size:13px; font-style:normal; color:var(--ink-3) }
-@media (prefers-reduced-motion: reduce) { #book, #book.open { transition:none; transform:none } }`;
+#book .key { display:flex; align-items:center; gap:8px; padding:10px 40px 0; font-size:14px; color:var(--ink-2) }
+#book .key button { all:unset; box-sizing:border-box; cursor:pointer; min-height:28px; padding:0 8px; display:inline-flex; align-items:center; color:var(--ink-2); transition:transform 120ms ease-out }
+#book .key button:hover { color:var(--ink) }
+#book .key button:active, #cheatsBtn:active { transform:scale(.97) }
+#book .key button:disabled { opacity:.4; cursor:default }
+#book .key button.now { padding:0 12px; color:var(--ink); border:1px solid var(--line) }
+#book .key button.now:hover { border-color:var(--ink) }
+#book .key button.now[aria-pressed=true] { border-color:var(--warn); background:rgba(180,70,58,.26); font-style:italic }
+#cheatsBtn { position:fixed; z-index:43; left:calc(10px + env(safe-area-inset-left)); top:calc(10px + env(safe-area-inset-top)); min-height:32px; padding:0 14px; border-radius:2px; cursor:pointer;
+  font:italic 14px/1 var(--serif); letter-spacing:.04em; color:var(--ink); background:rgba(8,6,5,.62); border:1px solid var(--line); opacity:.7; transition:opacity 160ms ease-out, transform 120ms ease-out }
+#cheatsBtn:hover { opacity:1; border-color:var(--ink) }
+body:has(#fbBtn) #cheatsBtn { left:calc(112px + env(safe-area-inset-left)) }   /* beside Feedback (web/feedback.js) */
+/* Only over the game: not while booting, on the title or error card, with the book open, or while the mouse is captured. */
+html.booting #cheatsBtn, #card:not([data-state=gone]):not([data-state=ready]) ~ #cheatsBtn, #book.open ~ #cheatsBtn, #cheatsBtn.locked, body.nohud #cheatsBtn { display:none }
+@media (pointer: coarse) { body #cheatsBtn, body:has(#fbBtn) #cheatsBtn { left:calc(14px + env(safe-area-inset-left)); top:calc(62px + env(safe-area-inset-top)); min-height:44px; padding:0 16px; border-radius:22px; font-style:normal; font-size:15px }
+  #cheatsBtn span, #book .key { display:none } }   /* no keys on a phone */
+@media (prefers-reduced-motion: reduce) { #book, #book.open { transition:none; transform:none } #cheatsBtn, #book .key button { transition:none } #cheatsBtn:active, #book .key button:active { transform:none } }`;
   document.head.append(css);
   const el = document.createElement('section');
   el.id = 'book'; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', 'Black book'); el.setAttribute('aria-hidden', 'true');
   el.innerHTML = '<nav role="tablist"></nav><ul role="listbox"></ul><footer aria-live="polite"></footer>';
   document.body.append(el);
-  const [nav, list, foot] = el.children;
+  const [nav, list, foot] = el.children, help = document.createElement('small');
   const active = new Set(); let page = 0, row = 0, open = false, busy = Promise.resolve();
+
+  // The key that opens and closes the book, a KeyboardEvent.code. ` works too, until the player picks a key of their own.
+  const STORE = 'rn-cheats-key', DEFAULT = 'F1';
+  const usable = c => typeof c === 'string' && /^[A-Z][A-Za-z0-9]{1,30}$/.test(c) && !/^((Shift|Control|Alt|Meta|OS)(Left|Right)?|CapsLock|Fn|FnLock|Escape|Unidentified|Enter|Space|Backspace|Arrow(Up|Down|Left|Right)|Key[WASD]|F(4|5|6|8|9|10|11))$/.test(c);
+  let key = DEFAULT, layout = null, capturing = false;
+  try { const c = localStorage.getItem(STORE); if (usable(c)) key = c; } catch {}
+  const opens = c => c === key || (key === DEFAULT && c === 'Backquote');
+  const keyName = c => layout?.get(c)?.toUpperCase() || (c === 'Backquote' ? '`' : c.replace(/^(Key|Digit)(?=.$)/, '').replace(/([a-z])([A-Z0-9])/g, '$1 $2'));
+  const button = (textContent, onclick, className = '') => {
+    const b = Object.assign(document.createElement('button'), { type: 'button', tabIndex: -1, className, textContent, onclick });
+    b.addEventListener('mousedown', e => e.preventDefault());        // the canvas keeps the focus
+    return b;
+  };
+  const keyBtn = button('', () => capture(!capturing), 'now'), resetBtn = button('Reset', () => { resetKey(); say(`${keyName(key)} opens and closes this`); });
+  const keyRow = Object.assign(document.createElement('div'), { className: 'key' });
+  keyRow.append('Key:', keyBtn, resetBtn, button('Close', () => show(false)));
+  el.append(keyRow);
+  const openBtn = button('Cheats', () => show(true)), hint = document.createElement('span');
+  openBtn.id = 'cheatsBtn'; openBtn.append(hint); document.body.append(openBtn);
+  function paint() {
+    const name = keyName(key);
+    hint.textContent = ' · ' + name;
+    help.textContent = `↑ ↓ choose · ← → page · Enter use · ${name} close`;
+    keyBtn.textContent = capturing ? 'Press any key…' : name; keyBtn.setAttribute('aria-pressed', capturing);
+    keyBtn.setAttribute('aria-label', capturing ? 'Press any key, Esc to cancel' : `Key: ${name}. Change it`);
+    resetBtn.disabled = key === DEFAULT;
+  }
+  function capture(on) { if (on === capturing) return; capturing = on; paint(); say(on ? 'The new key opens and closes this. Esc to cancel' : pages[page].items[row]?.hint || ''); }
+  function setKey(c) {
+    if (!usable(c)) return false;
+    key = c; try { localStorage.setItem(STORE, c); } catch {}
+    paint(); return true;
+  }
+  function resetKey() { key = DEFAULT; try { localStorage.removeItem(STORE); } catch {} paint(); }
+  navigator.keyboard?.getLayoutMap?.().then(m => { layout = m; paint(); }).catch(() => {});   // Chrome: the letter printed on this keyboard
+
+  // The mouse is free while the book is open and goes back to the game if the game had it.
+  const lockEl = () => document.pointerLockElement || document.webkitPointerLockElement || null;
+  const typing = t => Boolean(t?.isContentEditable || t?.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])'));
+  let resume = false;
+  function freeMouse() {
+    if (!lockEl()) return;
+    resume = true;
+    if (globalThis.rnPadCtl?.exitLock) globalThis.rnPadCtl.exitLock();   // input.js: this way it is not taken for an Esc to the game
+    else (document.exitPointerLock || document.webkitExitPointerLock)?.call(document);
+  }
+  function returnMouse() {
+    if (open || !resume || document.querySelector('dialog[open]') || typing(document.activeElement)) return;   // a dialog took over: it reopens the book
+    resume = false;
+    if (globalThis.rnPadCtl?.isExclusive?.()) globalThis.rnPadCtl.requestLock();
+  }
+  const onLock = () => openBtn.classList.toggle('locked', Boolean(lockEl()));
+  for (const t of ['pointerlockchange', 'webkitpointerlockchange']) document.addEventListener(t, onLock);
+  addEventListener('blur', () => capture(false));
+  addEventListener('pointerdown', e => {
+    if (capturing && !keyBtn.contains(e.target)) capture(false);
+    // A click on the picture closes the book; the same click takes the mouse back in input.js.
+    if (open && e.target?.tagName === 'CANVAS') { resume = false; show(false); }
+  }, true);
 
   // One chunk at a time: rn_lua_buf is a single slot. Resolves to {err, out}; err 2 = the script VM is not up yet.
   const runLua = globalThis.rnLua = src => (busy = busy.catch(() => {}).then(async () => {
@@ -140,15 +216,20 @@
     return runLua(PLAYER + `local E,o,mine={},p:GetPos(),p:GetOwner() for i=1,${k} do local e=game.entitywrapper:GetEntityByGUID(rnG[i]) if e then local ok,d=pcall(function() local q=e:GetPos() return math.sqrt((q.x-o.x)^2+(q.y-o.y)^2+(q.z-o.z)^2) end)
       if ok and d<${it.radius || 60} and not (mine and d<3) and (${it.near}~=14 or (e.health or 0)>0 and e.health<=300) then E[#E+1]={d=d,e=e} end end end rnG=nil table.sort(E,function(a,b) return a.d<b.d end) if #E==0 then return "!Nobody around" end ` + it.run);
   }
+  globalThis.rnAround = around;
   const say = t => { foot.firstChild ? foot.firstChild.textContent = t : foot.append(t); };
   async function use(it) {
+    if (!it) return;                                  // the chosen row is gone
     if (it.near) { const r = await around(it); say(r.err ? (r.err === 2 ? 'Start playing first' : 'Not possible right now') : r.out.replace(/^!/, '')); if (r.err === 1) console.log('cheats: ' + it.id + ': ' + r.out); return; }
+    if (it.js) { const t = await it.js(); draw(); say(t || it.hint); return; }
     if (it.jump) { show(false); globalThis.rnJumpChapter?.(it.jump) || globalThis.rnShell?.toast('Wait for the game to load'); return; }
     const turnOn = it.toggle && !active.has(it.id);
     const r = await runLua((it.raw ? '' : it.car ? CAR : PLAYER) + (it.toggle ? (turnOn ? it.on : it.off) : it.run));
     if (r.err || r.out[0] === '!') { say(r.err === 2 ? 'Start playing first' : r.err ? 'Not possible right now' : r.out.slice(1)); if (r.err === 1) console.log('cheats: ' + it.id + ': ' + r.out); return; }
-    if (it.toggle) { turnOn ? active.add(it.id) : active.delete(it.id); it.mem?.(turnOn); draw(); }
-    say(r.out || (turnOn ? `${it.label}: on` : `${it.label}: off`));
+    if (it.toggle) { turnOn ? active.add(it.id) : active.delete(it.id); it.mem?.(turnOn); draw(); globalThis.rnNativeCheats?.refresh?.(); }
+    const msg = r.out || (turnOn ? `${it.label}: on` : `${it.label}: off`);
+    say(msg);
+    if (!open) globalThis.rnShell?.toast?.(msg);
   }
   globalThis.rnCheat = id => { const it = pages.flatMap(p => p.items).find(i => i.id === id); return it && use(it); };
   // Toggles survive deaths, loads and chapter changes: the entity is new each time, so they are asserted again.
@@ -163,33 +244,43 @@
     [...nav.children].forEach((b, i) => { b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', i === page); });
     list.replaceChildren(...pages[page].items.map((it, i) => {
       const li = document.createElement('li'), s = document.createElement('span');
-      li.append(it.label, s); s.textContent = it.toggle ? (active.has(it.id) ? 'on' : 'off') : '';
+      li.append(it.label, s); s.textContent = it.toggle ? (active.has(it.id) ? 'on' : 'off') : it.state?.() || '';
       li.classList.toggle('on', active.has(it.id)); li.setAttribute('role', 'option'); li.setAttribute('aria-current', i === row);
       li.onmouseenter = () => { if (row !== i) { row = i; mark(); } }; li.onclick = () => { row = i; mark(); use(it); };
       return li;
     }));
-    foot.replaceChildren('', Object.assign(document.createElement('small'), { textContent: '↑ ↓ choose · ← → page · Enter use · F1 close' }));
+    foot.replaceChildren('', help);
     mark();
   }
   function mark() {
     [...list.children].forEach((li, i) => { li.setAttribute('aria-current', i === row); if (i === row) li.scrollIntoView({ block: 'nearest' }); });
     say(pages[page].items[row]?.hint || '');
   }
-  function show(v) {
+  function show(v, name) {
     if (v === open) return;
+    if (name) { page = Math.max(0, pages.findIndex(p => p.name === name)); row = 0; }
     open = v; el.classList.toggle('open', v); el.setAttribute('aria-hidden', !v);
-    if (v) { draw(); dispatchEvent(new Event('blur')); }            // blur: input.js releases every held key, Vito stops
+    if (v) { draw(); dispatchEvent(new Event('blur')); freeMouse(); }            // blur: input.js releases every held key, Vito stops
+    else { capture(false); setTimeout(returnMouse, 0); }
   }
   const step = { ArrowUp: () => row = (row + pages[page].items.length - 1) % pages[page].items.length, ArrowDown: () => row = (row + 1) % pages[page].items.length };
   const act = code => {
-    if (step[code]) { step[code](); mark(); }
+    if (capturing) capture(false);                    // the pad moved on
+    else if (step[code]) { step[code](); mark(); }
     else if (code === 'ArrowLeft' || code === 'ArrowRight') { page = (page + (code === 'ArrowLeft' ? pages.length - 1 : 1)) % pages.length; row = 0; draw(); }
     else if (code === 'Enter' || code === 'Space') use(pages[page].items[row]);
     else if (code === 'Escape' || code === 'Backspace') show(false);
   };
   addEventListener('keydown', e => {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    if (e.code === 'F1' || e.code === 'Backquote') { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) show(!open); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey || typing(e.target) || globalThis.rnFeedback?.isOpen?.()) return;
+    if (capturing) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (e.repeat) return;
+      if (e.code === 'Escape') capture(false);
+      else if (setKey(e.code)) { capture(false); say(`${keyName(key)} opens and closes this`); }
+      return;
+    }
+    if (opens(e.code)) { e.preventDefault(); e.stopImmediatePropagation(); if (!e.repeat) show(!open); return; }
     if (!open) return;
     if (['KeyW', 'KeyA', 'KeyS', 'KeyD'].includes(e.code)) return;   // keep walking with the book open
     e.preventDefault(); e.stopImmediatePropagation(); act(e.code);
@@ -199,9 +290,17 @@
   const bits = () => { let m = 0; for (const g of navigator.getGamepads?.() || []) if (g) [10, 11, 12, 13, 14, 15, 0, 1].forEach((b, i) => { if (g.buttons[b]?.pressed) m |= 1 << i; }); return m; };
   (function pad() {
     const m = bits(), hit = m & ~prev; prev = m;
-    if ((m & 3) === 3 && (hit & 3)) show(!open);
-    else if (open) ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter', 'Escape'].forEach((k, i) => { if (hit & (4 << i)) act(k); });
+    if (!globalThis.rnFeedback?.isOpen?.()) {
+      if ((m & 3) === 3 && (hit & 3)) show(!open);
+      else if (open) ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Enter', 'Escape'].forEach((k, i) => { if (hit & (4 << i)) act(k); });
+    }
     requestAnimationFrame(pad);
   })();
+  paint(); onLock();
+  const byId = id => pages.flatMap(p => p.items).find(i => i.id === id);
+  globalThis.rnNativeRows = ['god', 'ammo', 'cops', 'eyes', 'heal', 'cash', 'all', 'tank', 'valet', 'fix'].map(byId).filter(Boolean).map(it => ({
+    text: () => it.label + (it.toggle ? (active.has(it.id) ? ': on' : ': off') : ''), run: () => use(it) }));
+  globalThis.rnNativeRows.push({ text: () => 'All cheats', run: () => show(true) });
   globalThis.rnBook = { show, isOpen: () => open };
+  globalThis.rnCheats = { open: name => show(true, name), close: () => show(false), toggle: () => show(!open), getKey: () => key, setKey, resetKey };
 })();

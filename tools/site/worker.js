@@ -212,6 +212,23 @@ async function page(req, env, k, base) {
   return new HTMLRewriter().onDocument({ end(e) { e.append(`<script src="/__m2b.js?b=${k.c}${k.tester ? '&t=1' : ''}" defer></script>`, { html: true }); } }).transform(res);
 }
 
+// web/feedback.js (m2-feedback-1): the player's words plus a few machine facts. Only these fields, with these types, pass.
+const FB_KINDS = ['bug', 'crash', 'perf', 'idea', 'other'];
+const FB_STR = { b: 40, rel: 40, sid: 16, os: 12, br: 24, gpu: 60, res: 12, preset: 12, fail: 80, url_path: 120 };
+const FB_NUM = ['p50', 'p95', 'max', 't', 'boot'];
+function feedback(j) {
+  if (j.ev !== 'feedback' || !FB_KINDS.includes(j.kind) || typeof j.msg !== 'string' || !j.msg.trim() || j.msg.length > 1000) return null;
+  const out = { format: 'm2-feedback-1', ev: 'feedback', kind: j.kind, msg: j.msg };
+  for (const [k, v] of Object.entries(j)) {
+    if (k === 'format' || k === 'ev' || k === 'kind' || k === 'msg') continue;
+    if (Object.hasOwn(FB_STR, k) && typeof v === 'string') out[k] = v.slice(0, FB_STR[k]);
+    else if (FB_NUM.includes(k) && Number.isFinite(v)) out[k] = v;
+    else return null;
+  }
+  if (out.url_path) out.url_path = out.url_path.split(/[?#]/)[0];
+  return out;
+}
+
 // POST /t: one m2-session-1 beacon -> r2:mafia2-telemetry/<day>/<time>-<rand>.json. Only the listed fields are kept.
 async function telemetry(req, env) {
   const body = await req.text();
@@ -225,6 +242,14 @@ async function telemetry(req, env) {
       : d < 4 && Array.isArray(v) ? v.slice(0, 64).map(x => keep(x, d + 1))
       : d < 4 && typeof v === 'object' ? Object.fromEntries(Object.entries(v).slice(0, 64).map(([k, x]) => [k.slice(0, 24), keep(x, d + 1)])) : null;
     await env.TELEM.put('rum/' + name, JSON.stringify({ ...keep(j, 0), country: req.cf?.country || '' }) + '\n');
+    return new Response(null, { status: 204 });
+  }
+  // -> r2:mafia2-telemetry/feedback/<day>/...; the 4096 limit is in bytes, as the words may not be ASCII.
+  if (j && j.format === 'm2-feedback-1') {
+    if (new TextEncoder().encode(body).length > 4096) return new Response(null, { status: 413 });
+    const out = feedback(j);
+    if (!out) return new Response(null, { status: 400 });
+    await env.TELEM.put('feedback/' + name, JSON.stringify({ ...out, country: req.cf?.country || '' }) + '\n');
     return new Response(null, { status: 204 });
   }
   if (body.length > 4096) return new Response(null, { status: 413 });

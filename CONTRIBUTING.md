@@ -5,7 +5,7 @@ Bug reports, device and browser fixes, and reverse-engineering notes are welcome
 ## Good places to help
 
 - **Browsers and machines the game does not start on.** Most failed page loads in the field are `REQ GPU` (no WebGPU adapter). Reports with the browser, OS, GPU and the text of the error card are useful; fixes in `web/boot.js` and `web/gpu.js` more so.
-- **Memory on 8 GB machines.** The page needs one 2.4 GB block; saves, the archive cache and the pipeline cache all compete with it (`host/snap.c`, `host/files.c`, `web/io.js`, `web/snap.js`).
+- **Memory on 8 GB machines.** The page needs one 1.9 GB block; saves, the archive cache and the pipeline cache all compete with it (`host/snap.c`, `host/files.c`, `web/io.js`, `web/snap.js`).
 - **D3D9 to WebGPU.** Shader translation, pipeline warm-up and compatibility-mode devices live in `host/d3d9.c` and `web/gpu.js`.
 - **The lifter.** `tools/recomp/x2w_rs` (Rust) turns x86-32, x87 and SSE into WebAssembly functions. `tools/recomp/x87gate.py` is the gate a change must pass.
 

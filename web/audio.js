@@ -90,6 +90,9 @@ async function startAudio(M, log) {
   if (!Ctx || typeof AudioWorkletNode === 'undefined') { say('audio off: no AudioWorklet in this browser'); return null; }
   // 44100 is a request: iOS Safari and Bluetooth outputs may keep 48000, the worklet resamples by ratio. A browser that
   // refuses the rate (NotSupportedError) gets the device's own.
+  // iOS Safari 16.4+ defaults WebAudio to "ambient", so the hardware mute switch silences the entire game even while running.
+  const setPlaybackSession = () => { try { if (navigator.audioSession && navigator.audioSession.type !== 'playback') navigator.audioSession.type = 'playback'; } catch {} };
+  setPlaybackSession();
   let ctx;
   try { ctx = new Ctx({ sampleRate: 44100, latencyHint: 'interactive' }); }
   catch (e) { say(`audio context at 44100 Hz refused (${e.name}), using the device rate`); try { ctx = new Ctx({ latencyHint: 'interactive' }); } catch (e2) { say(`audio off: ${e2.name}: ${e2.message}`); return null; } }
@@ -144,8 +147,10 @@ async function startAudio(M, log) {
     }
   };
   const onFocus = () => { if (ctx.state !== 'running') resume(); };
+  const onInterrupt = () => { setPlaybackSession(); requestResync(); resume(); };
   document.addEventListener('visibilitychange', onVis);
   addEventListener('focus', onFocus);
+  try { navigator.audioSession?.addEventListener?.('statechange', onInterrupt); } catch {}
   let statsTimer = 0;
   const syncState = () => {
     const st = ctx.state;
@@ -153,6 +158,7 @@ async function startAudio(M, log) {
       banner(false); arm(false);
       document.removeEventListener('visibilitychange', onVis);
       removeEventListener('focus', onFocus);
+      try { navigator.audioSession?.removeEventListener?.('statechange', onInterrupt); } catch {}
       clearInterval(statsTimer); statsTimer = 0; return;
     }
     if (st === 'running' && prevState !== 'running') requestResync();
@@ -161,6 +167,7 @@ async function startAudio(M, log) {
     banner(need); arm(need);
   };
   const resume = () => {
+    setPlaybackSession();
     if (ctx.state === 'running' || ctx.state === 'closed') return;
     try {
       const p = ctx.resume();

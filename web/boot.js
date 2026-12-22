@@ -151,15 +151,30 @@ const ui = (() => {
 // Engine download progress: the loader's own fetches of the primary and deferred modules, counted once each as their
 // bytes stream into compileStreaming (a later re-fetch of the same URL, e.g. for worker shared memory, is not counted).
 const engineDl = { total: 0, mods: {} };
+// Bounded retry for transient mobile/WebKit network drops ("TypeError: Load failed" / 5xx) on idempotent GET boot fetches.
+// Never retries 404 (optional files like split.json / pipe_seed.json / BYO fallback stay instant).
+const bootFetch = (nativeFetch => async (input, init, tries = 3) => {
+  const method = (init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
+  const canRetry = method === 'GET' && tries > 1;
+  for (let i = 0; ; i++) {
+    try {
+      const r = await nativeFetch(input, init);
+      if (!canRetry || i >= tries - 1 || r.ok || (r.status !== 408 && r.status !== 429 && r.status < 500)) return r;
+    } catch (e) {
+      if (!canRetry || i >= tries - 1 || e?.name === 'AbortError' || init?.signal?.aborted || input?.signal?.aborted) throw e;
+    }
+    await new Promise(ok => setTimeout(ok, 300 * (3 ** i)));
+  }
+})(window.fetch.bind(window));
 {
   const nativeFetch = window.fetch.bind(window);
   window.fetch = async (input, init) => {
-    const r = await nativeFetch(input, init);
     const url = typeof input === 'string' ? input : input?.url || '';
     const m = /\/out\/mafia2(\.deferred)?\.wasm(\?|$)/.exec(url);
     const key = m && (m[1] ? 'deferred' : 'primary');
     const method = (init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
-    if (!key || method !== 'GET' || !r.ok || !r.body || engineDl.mods[key]) return r;
+    const r = key && method === 'GET' ? await bootFetch(input, init, 3) : await nativeFetch(input, init);
+    if (!key || method !== 'GET' || !r.ok || !r.body || engineDl.mods[key]?.done) return r;
     const mod = engineDl.mods[key] = { got: 0, done: 0, start: performance.now() };
     if (key === 'primary') window.rnRum?.engine(r);
     // Count a clone and hand the browser's own response on: a Response made here has no cache entry behind it, and Chrome
@@ -231,7 +246,7 @@ window.rnShell = {
     toastTimer = setTimeout(() => toastEl.classList.remove('on'), ms);
   },
 };
-function focusGame() { try { activeScreen()?.focus({ preventScroll: true }); } catch { activeScreen()?.focus(); } }
+function focusGame() { if (window.rnFeedback?.isOpen?.()) return; try { activeScreen()?.focus({ preventScroll: true }); } catch { activeScreen()?.focus(); } }
 // One gesture does what a console's "Press Start" does: keyboard (Esc to the game), sound, mouse.
 function engage() {
   if (card?.dataset.state === 'closed') { location.reload(); return; }   // Play after Exit Game: a fresh start
@@ -568,7 +583,7 @@ function log(text) {
 function explain(reason) {
   const r = String(reason || '');
   const need = /REQ (\w+): (.*)/.exec(r);
-  if (need) return [need[1], 'This device can’t run Mafia II yet', need[2]];
+  if (need) return [need[1], need[1] === 'SAFELINK' ? 'Open Mafia II in a new tab' : 'This device can’t run Mafia II yet', need[2]];
   if (/WebAssembly\.Memory|could not allocate memory/i.test(r))
     return ['MEMORY', 'Not enough memory', 'Mafia II needs one block of 1.9 GB in a single tab. Use a 64-bit browser on a computer with 8 GB or more, and close other tabs.'];
   if (/device lost/i.test(r))
@@ -781,6 +796,11 @@ async function requirements() {
     : firefox ? `This Firefox has no WebGPU${win ? '. Update it to version 141 or later, or open' : ' on this computer. Open'} this page in Chrome or Edge.`
     : safari ? 'This Safari has no WebGPU. Update to Safari 26 or later, and if Lockdown Mode is on, turn it off for this site (Safari > Settings > Websites). Chrome also works.'
     : 'This browser has no WebGPU. Use a current Chrome or Edge, Safari 26 or later, or Firefox 141 or later on Windows.');
+  // iOS/macOS 27 "Enhanced Security": Safari opens some links (from an http page or redirect, or a text from an unknown number) in
+  // a process with no JIT. Its one visible sign: isolated page, but no SharedArrayBuffer global (tools/phone/enhanced_security.mjs).
+  // Reload and links keep the mode; only an address the player opens from Safari's own UI leaves it (bugs.webkit.org 330891).
+  if (isWebKit && crossOriginIsolated && typeof SharedArrayBuffer === 'undefined')
+    no('SAFELINK', `This link opened in the browser’s protected mode, which is too slow for the game. Open a new tab and type ${location.host}. Reloading this page does not help.`);
   if (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined')
     no('THREADS', inApp ? INAPP_MSG
       : (location.hostname === 'localhost' || location.hostname === '127.0.0.1' || isDev())
@@ -887,26 +907,34 @@ async function boot() {
   // Start every independent boot fetch/worker before the first await: the wasm shards compile while requirements,
   // auto-preset, Quick Resume, saves, images and the pack stream run, instead of after them (serial waterfall).
   const canvas = document.querySelector('#screen');
-  const hostedP = fetch('/game/pc/mafia2.exe', { headers: { Range: 'bytes=0-1' } }).then(r => r.ok, () => false);
+  const hostedP = bootFetch('/game/pc/mafia2.exe', { headers: { Range: 'bytes=0-1' } }).then(r => r.ok, () => false);
   const byoP = hostedP.then(h => h ? null : byoPick(card)).then(v => ({ ok: true, v }), e => ({ ok: false, e }));
   // The boot's reads in one download (tools/boot_pack.py; mafia2.cc serves it, serve_demo.py --pack), started now so it
   // runs beside the compile. No /boot.pack on the server: every read is a range fetch as before. ?pack=0 turns it off.
   const packWorker = qs.get('pack') !== '0' ? startPack('/boot.pack') : undefined;
-  const script = document.createElement('script');
-  script.src = '/out/mafia2.js';
-  const readyP = new Promise((resolve, reject) => {
-    script.onload = resolve;
-    script.onerror = () => reject(Error('Missing /out/mafia2.js. Run build_wasm.py --mode full.'));
-  }).then(() => ({ ok: true }), e => ({ ok: false, e }));
-  document.head.append(script);
-  const imageManifestP = fetch('/out/images.json').then(async manifest => {
+  const loadScript = (src, tries = 3) => new Promise((resolve, reject) => {
+    const go = i => {
+      const s = document.createElement('script');
+      s.src = i ? `${src}${src.includes('?') ? '&' : '?'}r=${i}` : src;
+      s.onload = resolve;
+      s.onerror = () => {
+        s.remove();
+        if (i + 1 < tries) setTimeout(() => go(i + 1), 300 * (3 ** i));
+        else reject(Error(`Missing ${src}. Run build_wasm.py --mode full.`));
+      };
+      document.head.append(s);
+    };
+    go(0);
+  });
+  const readyP = loadScript('/out/mafia2.js').then(() => ({ ok: true }), e => ({ ok: false, e }));
+  const imageManifestP = bootFetch('/out/images.json').then(async manifest => {
     if (!manifest.ok) throw Error('Missing guest image manifest');
     return manifest.json();
   });
   const imagesP = (async () => {
     const names = await imageManifestP;
     return Promise.all(names.map(async name => {
-      const r = await fetch('/img/' + encodeURIComponent(name.split('/').pop()));
+      const r = await bootFetch('/img/' + encodeURIComponent(name.split('/').pop()));
       if (r.ok) return [name, new Uint8Array(await r.arrayBuffer())];
       const byoR = await byoP;
       if (byoR.ok) {
@@ -923,12 +951,12 @@ async function boot() {
   const splitMode = splitFlag && splitFlag !== '1' ? splitFlag : 'after-primary';
   const splitManifestP = splitFlag === '0'
     ? Promise.resolve(null)
-    : fetch('/out/split.json').then(r => r.ok ? r.json() : null).catch(() => null);
+    : bootFetch('/out/split.json').then(r => r.ok ? r.json() : null).catch(() => null);
   // Kick off pipeline seed fetch in parallel with WASM compilation (default /out/pipe_seed.json if present; ?pipeseed=0 disables).
   const seedParam = qs.get('pipeseed');
   const seedUrl = seedParam === '0' ? null : (seedParam || '/out/pipe_seed.json');
   const pipeSeedP = seedUrl
-    ? fetch(seedUrl).then(r => (r.ok ? r.json() : null)).catch(() => null)
+    ? bootFetch(seedUrl).then(r => (r.ok ? r.json() : null)).catch(() => null)
     : Promise.resolve(null);
   // ?snap=save:<name> / ?snap=load:<name>: snapshot in OPFS (web/snap.js, host/snap.c).
   const snapP = snapPrepare(qs, log).then(v => ({ ok: true, v }), e => ({ ok: false, e }));
@@ -1180,7 +1208,9 @@ async function boot() {
       log('pipeline seed: unavailable');
     }
   }
-  const gpuStart = useGpuWorker && typeof startGpuWorker === 'function' ? startGpuWorker : startGpuOnPage;
+  const gpuStart = useGpuWorker && typeof startGpuWorker === 'function' ? startGpuWorker
+    : typeof startGpuOnPage === 'function' ? startGpuOnPage : null;
+  if (!gpuStart) throw Error('Missing graphics script (reload the page)');
 
   const mR = await Mafia2P;
   if (!mR.ok) throw mR.e;

@@ -2520,15 +2520,45 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     pcWait.delete(hash);
     pcPump();
   }
+  // Safari up to 27.2 compiles createRenderPipelineAsync on the one queue that also runs every submit (bugs.webkit.org 324043,
+  // fixed in WebKit main 2026-09-13): each frame waits for all the compiles ahead of it, 1-2.5 s with 8 in flight on an
+  // iPhone. No version test: an empty submit sent behind n compiles either comes back at once or only after they settle.
+  let pcSerialEngine = false, pcProbes = 0, pcProbing = false, pcProbeAt = 0, pcSettled = 0, pcCost = 0, pcResume = 0, pcTimer = 0;
+  const pcIsWk = typeof navigator !== 'undefined' && /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium/.test(navigator.userAgent);
+  function pcProbe() {
+    if (!pcIsWk || pcSerialEngine || pcProbing || pcProbes >= 40 || pcInFlight < 4) return;
+    const t = performance.now();
+    if (pcProbes && t - pcProbeAt < 500) return;      // spread over the boot: the first compiles can all come from a cache
+    pcProbing = true; pcProbes++; pcProbeAt = t;
+    const before = pcSettled, ahead = pcInFlight;
+    device.queue.submit([]);
+    device.queue.onSubmittedWorkDone().then(() => {
+      pcProbing = false;
+      const ms = performance.now() - t;
+      if (ms > 25 && pcSettled - before >= ahead - 1) {
+        pcSerialEngine = true;
+        report(`gpu.js: this browser holds frames while it compiles (${ms | 0} ms behind ${ahead} pipelines): pre-warm runs one at a time, with gaps`);
+      }
+    }, () => { pcProbing = false; });
+  }
   function pcPump() {
     // Before frame 1 nothing is rendering yet, so saturate the browser's async compiler during boot
     // (cuts Chrome boot pre-warm ~3.3x and keeps WebKit's IPC pipeline full); throttle to 8 once live.
-    const isWk = typeof navigator !== 'undefined' && /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium/.test(navigator.userAgent);
     // Live, Metal's shader frontend runs at most 2 compiles per process (opus_lit.md F2): every speculative compile in
     // flight delays a pipeline the current frame needs (opus_lit F3: 121 ms with 0 ahead, 422 ms with 8).
     const critBusy = critPending || packetCompiling || deferActive > 0 || deferQ.length > 0;
     const inMenuOrLoad = firstFrame || (lastFrameDraws < 100 && !critBusy);
-    const limit = inMenuOrLoad ? (isWk ? 8 : (firstFrame ? 64 : 32)) : (critBusy ? SPEC_LIVE : SPEC_IDLE);
+    let limit = inMenuOrLoad ? (pcIsWk ? 8 : (firstFrame ? 64 : 32)) : (critBusy ? SPEC_LIVE : SPEC_IDLE);
+    if (pcSerialEngine) {
+      // One in flight compiles as many per second as eight here. Once frames are on screen, rest between two compiles for a
+      // multiple of what the last one cost, so pre-warm takes at most 1/4 of the queue in menus and 1/12 in play.
+      limit = !firstFrame && critBusy ? 0 : 1;
+      const wait = firstFrame ? 0 : pcResume + pcCost * (inMenuOrLoad ? 3 : 11) - performance.now();
+      if (limit === 0 || wait > 1) {
+        if (!pcTimer && pcQueue.length + pcRest.length) pcTimer = setTimeout(() => { pcTimer = 0; pcPump(); }, Math.max(16, Math.min(wait, 3000)));
+        return;
+      }
+    }
     while (pcInFlight < limit) {
       // High-priority real cached/seeded pipelines always run before low-priority speculative stage warm-ups;
       // defer speculative stage warm-ups until after Frame 1 is on screen so boot never waits behind throwaway compiles.
@@ -2555,16 +2585,19 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       pcInFlight++;
       pk.prewarm++;
       if (r.boot) cumStats.bootPrewarm++;
+      const t0 = performance.now();
       e.promise = device.createRenderPipelineAsync(d.desc).then(p => { e.p = p; e.promise = null; }, () => {
         e.promise = null;
         if (warm.get(r.key) === e) warm.delete(r.key);
       }).finally(() => {
-        pcInFlight--;
+        pcInFlight--; pcSettled++;
+        pcResume = performance.now(); pcCost = pcResume - t0;
         // seed drain clock: bootDone of bootPrewarm settled, the last at bootDoneMs (this worker's performance.now())
         if (r.boot) { cumStats.bootDone = (cumStats.bootDone || 0) + 1; cumStats.bootDoneMs = Math.round(performance.now()); }
         pcPump();
       });
     }
+    pcProbe();
   }
   // Kick off boot-time async pipeline pre-warming immediately (overlaps WASM boot & SDS loading before frame 1!).
   if (pcQueue.length || pcRest.length) pcPump();

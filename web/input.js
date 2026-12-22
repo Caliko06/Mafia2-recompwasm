@@ -112,9 +112,14 @@ function startInput(M, canvas, report, opts = {}) {
       try { Promise.resolve(ex.call(document)).catch(() => {}); } catch {}
     }
   };
+  const typing = () => {
+    const a = document.activeElement;
+    return Boolean(a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT' || a.isContentEditable));
+  };
   const isUiTarget = el => {
     if (document.getElementById('snapDrawer')?.classList.contains('open')) return true;
-    if (document.getElementById('rnPadMenu')) return true;
+    if (document.getElementById('rnPadMenu') || document.getElementById('rnPadWizard')) return true;
+    if (globalThis.rnFeedback?.isOpen?.()) return true;
     if (!el || el.offsetParent === null) return false;
     return el.id === 'log' || el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT';
   };
@@ -146,7 +151,7 @@ function startInput(M, canvas, report, opts = {}) {
       return;
     }
     if (e.metaKey) return;
-    if (!pointerLockEl() && isUiTarget(document.activeElement)) return;
+    if (globalThis.rnFeedback?.isOpen?.() || typing() || (!pointerLockEl() && isUiTarget(document.activeElement))) return;
     if (key === 0x01 && !e.repeat) lastEscAt = performance.now();
     e.preventDefault();
     send(key, true, e.repeat);
@@ -221,7 +226,7 @@ function startInput(M, canvas, report, opts = {}) {
   canvas.addEventListener('mousedown', e => {
     const tDom = feelOn ? performance.now() : 0;
     if (e.button === 1 || e.button === 3 || e.button === 4) e.preventDefault();
-    focusCanvas();
+    if (!globalThis.rnFeedback?.isOpen?.()) focusCanvas();
     // A left click that takes the mouse back (first click, after Esc/pause, alt-tab) only captures it, as on Windows where
     // the game never lost the mouse: sending it too fired a shot or threw a punch on every resume. Right/middle still pass,
     // so holding aim through the capture aims.
@@ -374,6 +379,8 @@ function startInput(M, canvas, report, opts = {}) {
         }
       }
     }
+    const touch = globalThis.rnTouchPad;             // on-screen controls, shaped like a standard pad
+    if (touch?.connected) w3cByIdx.set(touch.index, touch);
     // Also expose WebHID-only pads if not already seen via W3C Gamepad API.
     const hidOnly = [];
     if (hidMgr && db) {
@@ -423,12 +430,12 @@ function startInput(M, canvas, report, opts = {}) {
           st.connected = false; st.gpIndex = -1; st.hidKey = ''; st.id = ''; st.key = '';
           st.w2 = st.w3 = st.w4 = st.prevBtns = 0;
           report?.(`input: gamepad ${slot} disconnected (${oldName})`);
-          globalThis.rnShell?.toast?.(`Controller disconnected`);
+          if (oldName !== 'Touch controls') globalThis.rnShell?.toast?.(`Controller disconnected`);
           opts.onPadChange?.();
         }
         continue;
       }
-      const quiet = hidden || Boolean(globalThis.rnBook?.isOpen());   // the black book (web/cheats.js) owns the pad while open
+      const quiet = hidden || Boolean(globalThis.rnBook?.isOpen() || globalThis.rnFeedback?.isOpen?.() || document.getElementById('rnPadWizard'));   // modals own the pad while open
 
       anyConnected = true;
       let mapped;
@@ -471,7 +478,7 @@ function startInput(M, canvas, report, opts = {}) {
           const toastMsg = mapped.known
             ? `Controller connected: ${label}`
             : `Controller connected: ${label} · F4 to remap`;
-          globalThis.rnShell?.toast?.(toastMsg, mapped.known ? 2800 : 4500);
+          if (!gpObj?.touch) globalThis.rnShell?.toast?.(toastMsg, mapped.known ? 2800 : 4500);
           opts.onPadChange?.();
         }
         st.connected = true;
@@ -564,9 +571,9 @@ function startInput(M, canvas, report, opts = {}) {
     })();
   }
 
-  focusCanvas();
+  if (!globalThis.rnFeedback?.isOpen?.()) focusCanvas();
   const ctl = {
-    isExclusive, requestLock, exitLock, pollGamepads, openRemap, getPadStatus, hidMgr,
+    isExclusive, requestLock, exitLock, releaseAll, pollGamepads, openRemap, getPadStatus, hidMgr,
     requestHid: () => hidMgr ? hidMgr.requestDeviceFromGesture() : Promise.resolve(0),
   };
   globalThis.rnPadCtl = ctl;

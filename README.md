@@ -1,6 +1,6 @@
 # Mafia II in the browser
 
-Static x86-32 / x87 / SSE to WebAssembly recompiler and browser runtime for **Mafia II (PC, 2010)**. Live build: **[mafia2.cc](https://mafia2.cc)** (Chrome and Edge on a desktop with WebGPU).
+Static x86-32 / x87 / SSE to WebAssembly recompiler and browser runtime for **Mafia II (PC, 2010)**. Live build: **[mafia2.cc](https://mafia2.cc)** (Chrome and Edge on a desktop with WebGPU). What changed: [Releases](https://github.com/Caliko06/Mafia2-recompwasm/releases).
 
 The game's 10 original PE binaries (`mafia2.exe`, six APEX modules, `PhysXCore.dll`, `PhysXLoader.dll`, `NxCooking.dll`) are loaded into one flat 32-bit guest address space and lifted function by function to WebAssembly by `tools/recomp/x2w_rs`. There is no CPU emulator and no interpreter: the page runs the original program's own code, against a C reimplementation of the Windows, Direct3D 9, DirectSound and XInput surface it calls.
 
@@ -111,9 +111,11 @@ Paths outside the repository (the game folder, where builds go) come from the en
 ## What works and what does not
 
 - **Target hardware is modest:** Windows, 8 GB of RAM, an integrated GPU, 4 threads, a slow disk. The developer machines are Apple silicon and are only a lab; a change is not accepted on Apple silicon numbers alone.
-- **Needs** WebGPU, SharedArrayBuffer (COOP and COEP headers), WebAssembly SIMD and one 2.4 GB block of memory in the tab.
-- **Does not run** on iPhone or iPad, and on machines where the browser finds no WebGPU adapter (graphics acceleration off, or a blocked driver).
-- **Not measured:** Firefox, Safari, and any real Windows machine by the developer. Field telemetry of mafia2.cc is the only Windows evidence.
+- **Needs** WebGPU, SharedArrayBuffer (COOP and COEP headers), WebAssembly SIMD and one 1.9 GB block of memory in the tab.
+- **Does not run** on machines where the browser finds no WebGPU adapter (graphics acceleration off, or a blocked driver).
+- **Experimental:** iPhone, iPad and Android. There are no touch controls yet, and on many phones the game is slow or the tab closes.
+- **Barely tested:** Firefox (160 starts and plays in a short test) and Safari (only its engine, WebKit, in automated runs).
+- **Not measured** by the developer: any real Windows machine. Field telemetry of mafia2.cc is the only Windows evidence.
 
 ## Layout
 

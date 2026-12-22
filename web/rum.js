@@ -105,16 +105,28 @@
   };
   setInterval(drain, 2000);
 
+  const parseRel = () => {
+    try {
+      const cm = /(?:^|;\s*)m2b=([^;]+)/.exec(document.cookie || '');
+      if (cm) return cm[1].slice(0, 40);
+    } catch {}
+    for (const s of document.scripts || []) {
+      const sm = /\/__m2b\.js\?[^#]*\bb=([^&#]+)/.exec(s.src || '');
+      if (sm) try { return decodeURIComponent(sm[1]).slice(0, 40); } catch { return sm[1].slice(0, 40); }
+    }
+    return '';
+  };
+
   const snapshot = ev => {
     drain();
     const wasm = performance.getEntriesByType('resource').find(e => /\/out\/mafia2\.wasm/.test(e.name));
     return {
       format: 'mafia2-rum-1', sid, ev, t: int(now()),
       // repeat: the engine came from the browser's cache, so this machine has played this build before
-      build: R.build, nav: performance.getEntriesByType('navigation')[0]?.type || '',
+      build: R.build, rel: parseRel(), nav: performance.getEntriesByType('navigation')[0]?.type || '',
       repeat: wasm?.encodedBodySize ? wasm.transferSize < wasm.encodedBodySize / 2 : null, engineKb: int((wasm?.encodedBodySize || 0) / 1024), engineMs: int(wasm?.duration),
       os: /Windows/.test(ua) ? 'Windows' : /Android/.test(ua) ? 'Android' : /iPhone|iPad/.test(ua) ? 'iOS' : /CrOS/.test(ua) ? 'ChromeOS' : /Mac OS X/.test(ua) ? 'macOS' : /Linux/.test(ua) ? 'Linux' : 'other',
-      br: (/(Edg|OPR|Firefox)\/\d+/.exec(ua) || /Chrome\/\d+/.exec(ua) || /Version\/\d+/.exec(ua) || ['other'])[0],
+      br: (/(EdgA|EdgiOS|Edg|OPR|Firefox|CriOS|FxiOS)\/\d+/.exec(ua) || /Chrome\/\d+/.exec(ua) || /Version\/\d+(?:\.\d+)*/.exec(ua) || ['other'])[0],
       cores: navigator.hardwareConcurrency || 0, mem: navigator.deviceMemory || 0, dpr: devicePixelRatio,
       ...R.info, boot: R.boot, min1: min1.out, play: play.out, gpu: R.gpu,
       loaf: { n: loaf.n, blocked: int(loaf.blocked), max: int(loaf.max), worst: loaf.worst }, fail: R.fail,
