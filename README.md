@@ -8,9 +8,9 @@ The game's 10 original PE binaries (`mafia2.exe`, six APEX modules, `PhysXCore.d
 
 *The live site in a Chrome tab. The bar at the bottom is the page's own: 60.1 fps at 1920x1080 on Apple silicon.*
 
-| Driving through Chinatown (local build) | Empire Bay in the snow (local build) |
+| Daytime traffic in Empire Bay (local build) | Empire Bay in the snow (local build) |
 |---|---|
-| ![Driving a convertible through Chinatown, in a Chrome tab](docs/img/browser-chinatown-drive.webp) | ![Night traffic in the snow, in a Chrome tab](docs/img/browser-snow-drive.webp) |
+| ![Driving a turquoise sedan past a yellow taxi and a delivery truck](docs/img/drive-day-traffic.webp) | ![Night traffic in the snow](docs/img/drive-snow-night.webp) |
 
 ### Combat
 
@@ -22,7 +22,7 @@ Frames from screen recordings of the game in Chrome, cropped below the address b
 
 | | | |
 |---|---|---|
-| ![Shotgun blast on the red stairs](docs/img/combat-stairs-shotgun.webp) | ![Vito aims at burning police cars in Chinatown](docs/img/combat-chinatown-police.webp) | ![Close-range gunfight in a courtyard](docs/img/combat-courtyard.webp) |
+| ![Shotgun blast on the red stairs](docs/img/combat-stairs-shotgun.webp) | ![Vito runs past a burning police car in Chinatown](docs/img/combat-chinatown-wreck.webp) | ![Shootout with the police, the siren lighting a storefront red](docs/img/combat-police-shootout.webp) |
 
 ![Vito in a burning office in Chinatown, running in a browser tab](docs/img/vito-office.webp)
 
