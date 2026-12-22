@@ -6,8 +6,9 @@
   // Ids read off the HUD icon and magazine of each InventoryAddWeapon(id) in free ride, 2026-12-14.
   const WEAPONS = [[2, 'Snub revolver'], [6, 'Magnum revolver'], [3, 'Mauser C96'], [4, 'Colt 1911'], [5, 'Colt 1911, long magazine'], [8, 'Pump shotgun'], [9, 'Grease gun'], [10, 'MP 40'], [11, 'Thompson, drum'], [12, 'Thompson M1A1'], [13, 'Beretta 38A'], [14, 'MG 42'], [15, 'M1 Garand'], [17, 'Kar98k'], [16, 'Stick grenades'], [21, 'Molotovs']];
   const CAR = PLAYER + 'local c=p:GetOwner() if not c or not c.GetActualFuel then return "!Get in a car first" end ';
-  const FPV = 'local cam,want=game.cameramanager:GetPlayerMainCamera(0),rnEyesFoot if p:GetOwner()~=nil then want=rnEyesCar end '
-    + 'if want and not rnFPV then cam:EnableFPV(p,true) rnFPV=true elseif not want and rnFPV then cam:EnableFPV(p,false) rnFPV=nil end ';
+  const FPV = 'local cam,inCar=game.cameramanager:GetPlayerMainCamera(0),p:GetOwner()~=nil local want=inCar and rnEyesCar or rnEyesFoot '
+    + 'if want and not rnFPV then cam:EnableFPV(p,true) rnFPV=true elseif not want and rnFPV then cam:EnableFPV(p,false) rnFPV=nil end '
+    + 'local hide=not inCar and rnEyesFoot and true or false if hide~=rnFPVHide then pcall(function() p:ShowModel(not hide) end) rnFPVHide=hide end ';
   const PAINT = [['Cherry red', '150,12,14'], ['Midnight black', '8,8,9'], ['Cream', '214,200,160'], ['Racing green', '14,62,38'], ['Royal blue', '18,38,110'], ['Canary yellow', '214,160,20']];
   // Weather presets are per season: a summer sky over the snow city renders the ground black, so only the season that
   // is loaded is offered (chapters 2-5 and free ride parts 4-6 are winter; GameDirector.lua, FreerideScript.lua).
@@ -31,7 +32,7 @@
       { id: 'god', label: 'Untouchable', hint: 'Nothing hurts Vito', toggle: 1, on: 'p:SetDemigod(true) p.invulnerability=true', off: 'p:SetDemigod(false) p.invulnerability=false' },
       { id: 'ammo', label: 'Bottomless magazines', hint: 'Ammunition never runs out', toggle: 1, on: 'p:InventorySetUnlimitedAmmo(true)', off: 'p:InventorySetUnlimitedAmmo(false)' },
       { id: 'cops', label: 'The chief is a friend', hint: 'No police on the streets', toggle: 1, on: 'game.traffic:SetPolice(false) game.traffic:DespawnPolice()', off: 'game.traffic:SetPolice(true)', keep: 'game.traffic:SetPolice(false)' },
-      { id: 'eyes', label: "Vito's eyes", hint: 'First-person view on foot. Rough: his hands get in the way', toggle: 1, on: 'rnEyesFoot=true ' + FPV, keep: 'rnEyesFoot=true ' + FPV, off: 'rnEyesFoot=nil ' + FPV },
+      { id: 'eyes', label: "Vito's eyes", hint: 'First-person view on foot (hides body so hands stay clear)', toggle: 1, on: 'rnEyesFoot=true ' + FPV, keep: 'rnEyesFoot=true ' + FPV, off: 'rnEyesFoot=nil ' + FPV },
       { id: 'heal', label: 'Patch me up', hint: 'Full health now', run: 'p.health=p.healthmax return "Good as new"' },
       { id: 'cash', label: 'An envelope from Eddie', hint: 'Adds $1,000', run: 'p:InventoryAddMoney(100000) return "$1,000 in your pocket"' },
     ] },

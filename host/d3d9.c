@@ -942,8 +942,24 @@ static uint32_t IDirect3D9_GetAdapterMonitor(Ctx *c) { FIRST(); return ARG(1) ==
 
 // ---- surfaces, textures, GPU images -----------------------------------------------------------------
 // The GPU image of a surface: a standalone surface's own id (level 0), or its texture's id with level | face << 8.
-static uint32_t img_id(const Obj *s) { return s->container ? objs[s->container - 1].gpu : s->gpu; }
-static uint32_t img_lvl(const Obj *s) { return s->container ? (s->level | s->layer << 8) : 0; }
+// The guest always sees the original chain. Only a trimmed texture has a smaller
+// GPU charge than its logical size. Both sizes travel with the object across F9.
+static uint32_t gpu_base(const Obj *t) { return t->vram_size && t->vram_size < t->size; }
+static uint32_t img_id(const Obj *s) {
+    if (!s->container) return s->gpu;
+    const Obj *t = &objs[s->container - 1];
+    return s->level < gpu_base(t) ? 0 : t->gpu;
+}
+static uint32_t img_lvl(const Obj *s) {
+    if (!s->container) return 0;
+    uint32_t base = gpu_base(&objs[s->container - 1]);
+    return (s->level >= base ? s->level - base : 0) | s->layer << 8;
+}
+static void gpu_texture(const Obj *t, uint32_t gf, uint32_t flags) {
+    uint32_t base = gpu_base(t);
+    uint32_t w[6] = {t->gpu, t->w >> base, t->h >> base, t->levels - base, gf, flags};
+    gpu_cmd(GPU_TEXTURE, 6, w);
+}
 
 // Every packet d3d9 sends goes through submit(): it records which query ends the page has been given.
 static uint32_t queries_sent, queries_submitted;
@@ -1113,7 +1129,7 @@ static void upload(Obj *s, uint32_t y0, uint32_t y1, uint32_t z0, uint32_t z1) {
         if (direct) memcpy(o, row, bpr);
         else convert_row(s->fmt, row, s->w, o);
     }
-    uint32_t w10[10] = {id, s->level, s->container ? (s->d > 1 ? z0 : s->layer) : 0, 0, y0, s->w, y1 - y0,
+    uint32_t w10[10] = {id, img_lvl(s) & 255u, s->container ? (s->d > 1 ? z0 : s->layer) : 0, 0, y0, s->w, y1 - y0,
                         z1 - z0, bpr, off};
     gpu_cmd(GPU_TEXDATA, 10, w10);
     flush_big();
@@ -1158,10 +1174,18 @@ static uint32_t new_texture(Ctx *c, int iface, uint32_t w, uint32_t h, uint32_t 
     if (pool != POOL_SYSTEMMEM && pool != POOL_SCRATCH) {
         t->gpu = tk;
         uint32_t gf = gf_of(f, NULL), flags = (usage & (U_RENDERTARGET | U_DEPTHSTENCIL)) ? 1u : 0u;
-        if (iface == I_TEXTURE) { uint32_t w6[6] = {tk, w, h, levels, gf, flags}; gpu_cmd(GPU_TEXTURE, 6, w6); }
-        else if (iface == I_CUBE) { uint32_t w5[5] = {tk, w, levels, gf, flags}; gpu_cmd(GPU_CUBE, 5, w5); }
-        else { uint32_t w6[6] = {tk, w, h, d, levels, gf}; gpu_cmd(GPU_VOLUME, 6, w6); }
         t->vram_size = t->size;
+        if (iface == I_TEXTURE) {
+            // Only the managed, explicitly supplied BC chains. WebGPU requires a
+            // block-aligned base. texData rounds the smaller tail mips to whole blocks.
+            static int trim = -1;
+            if (trim < 0) trim = getenv("RN_DROP_MIP0") && !strcmp(getenv("RN_DROP_MIP0"), "1");
+            if (trim && pool == POOL_MANAGED && !usage && levels > 1 && w >= 16 && h >= 16 && !((w | h) & 7) &&
+                (f == F_DXT1 || f == F_DXT3 || f == F_DXT5))
+                t->vram_size -= objs[t->level0].size;
+            gpu_texture(t, gf, flags);
+        } else if (iface == I_CUBE) { uint32_t w5[5] = {tk, w, levels, gf, flags}; gpu_cmd(GPU_CUBE, 5, w5); }
+        else { uint32_t w6[6] = {tk, w, h, d, levels, gf}; gpu_cmd(GPU_VOLUME, 6, w6); }
         vram_used += t->vram_size;
     }
     st(c, out, g, 4);
@@ -1234,6 +1258,11 @@ static uint32_t lock_mem(Obj *o) {
 static uint32_t lock_rect(Ctx *c, Obj *s, uint32_t out, uint32_t rect, uint32_t flags) {
     if (!out || s->locked) return D3DERR_INVALIDCALL;
     if (!s->lockable && s->pool == POOL_DEFAULT) return D3DERR_INVALIDCALL;
+    if ((flags & 0x10) && s->container && !s->level && gpu_base(owner(s))) {
+        static int warned;
+        if (!warned++) rn_log("d3d9: RN_DROP_MIP0 cannot read back a discarded level 0");
+        return D3DERR_INVALIDCALL;
+    }
     uint32_t off = 0, y0 = 0, y1 = s->h;
     if (rect) {
         int32_t r[4]; memcpy(r, G(rect), 16);
@@ -1243,7 +1272,7 @@ static uint32_t lock_rect(Ctx *c, Obj *s, uint32_t out, uint32_t rect, uint32_t 
         y0 = (uint32_t)r[1]; y1 = (uint32_t)r[3];
     }
     int fresh = !s->mem;
-    lock_mem(s);
+    if (!lock_mem(s)) return D3DERR_OUTOFVIDEOMEMORY;
     if (fresh && img_id(s) && (s->usage & (U_RENDERTARGET | U_DEPTHSTENCIL)) && !(flags & 0x2000u)) {
         // Lockable render target: its current contents (D3DLOCK_DISCARD skips the read).
         read_now(img_id(s), img_lvl(s), s->w, s->h, s->pitch, G(s->mem));
@@ -1254,8 +1283,14 @@ static uint32_t lock_rect(Ctx *c, Obj *s, uint32_t out, uint32_t rect, uint32_t 
 }
 static uint32_t unlock_rect(Obj *s) {
     if (!s->locked) return D3DERR_INVALIDCALL;
-    rz_check(s, "UnlockRect");
     s->locked = 0;
+    if (s->container && !s->level && gpu_base(owner(s))) {
+        // A full-sized scratch allocation per outstanding lock, also for GetSurfaceLevel.
+        // Its bytes are deliberately discarded: this mode assumes write-only mip 0.
+        drop_mem(s);
+        return D3D_OK;
+    }
+    rz_check(s, "UnlockRect");
     if (!(s->lock_flags & 0x10)) {                          // D3DLOCK_READONLY: nothing changed
         upload(s, s->lock_lo, s->lock_hi, 0, 1);
         if (s->container && s->level == 0 && !(s->lock_flags & 0x8000)) gen_mips(&objs[s->container - 1]);
@@ -2559,8 +2594,10 @@ static void draw(Ctx *c, uint32_t type, const DrawIdx *ix, uint32_t up_off, uint
             const uint32_t *ss = dev.s.ss[k];
             t[T_ID] = tx ? tx->gpu : 0;
             t[T_AU] = ss[1]; t[T_AV] = ss[2]; t[T_AW] = ss[3]; t[T_MAG] = ss[5]; t[T_MIN] = ss[6];
-            t[T_MIP] = tx && tx->levels > 1 ? ss[7] : 0; t[T_ANISO] = ss[10]; t[T_LODBIAS] = ss[8];
+            uint32_t base = tx ? gpu_base(tx) : 0;
+            t[T_MIP] = tx && tx->levels > base + 1 ? ss[7] : 0; t[T_ANISO] = ss[10]; t[T_LODBIAS] = ss[8];
             t[T_MAXLEVEL] = ss[9] > (tx ? tx->lod : 0) ? ss[9] : (tx ? tx->lod : 0); t[T_BORDER] = ss[4]; t[T_SRGB] = ss[11];
+            if (base && t[T_MAXLEVEL]) t[T_MAXLEVEL]--;
             nbw += D_TEXN;
             if (tx && tx->gpu) trefs[ntref++] = tx->gpu;
             if (tx && ds_fmt(tx->fmt) && tx->fmt != F_INTZ && tx->iface == I_TEXTURE) cmp |= (uint16_t)(1u << k);
@@ -3331,7 +3368,7 @@ static void replay_objects(const char *why) {
         uint32_t gf = gf_of(o->fmt, NULL), flags = (o->usage & (U_RENDERTARGET | U_DEPTHSTENCIL)) ? 1u : 0u;
         switch (o->iface) {
         case I_SURFACE: if (!o->container) { uint32_t t[4] = {o->gpu, o->w, o->h, gf}; gpu_cmd(GPU_TARGET, 4, t); nt++; } break;
-        case I_TEXTURE: { uint32_t w[6] = {o->gpu, o->w, o->h, o->levels, gf, flags}; gpu_cmd(GPU_TEXTURE, 6, w); nx++; break; }
+        case I_TEXTURE: gpu_texture(o, gf, flags); nx++; break;
         case I_CUBE: { uint32_t w[5] = {o->gpu, o->w, o->levels, gf, flags}; gpu_cmd(GPU_CUBE, 5, w); nx++; break; }
         case I_VOLTEX: { uint32_t w[6] = {o->gpu, o->w, o->h, o->d, o->levels, gf}; gpu_cmd(GPU_VOLUME, 6, w); nx++; break; }
         case I_VB: case I_IB: {

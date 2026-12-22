@@ -209,7 +209,7 @@
     let overlay = document.getElementById('rnPadWizard');
     if (overlay) overlay.remove();
     const gp0 = getPadFn();
-    if (!gp0) { globalThis.rnShell?.toast?.('Plug in or press a button on a controller first'); return; }
+    if (!gp0) { globalThis.rnShell?.toast?.('Plug in or press a button on a controller first (on Windows, close Steam Input if captured)'); return; }
     const info = globalThis.rnGamepadDB.parseGamepadId(gp0.id);
 
     overlay = document.createElement('div');

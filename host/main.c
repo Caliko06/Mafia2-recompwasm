@@ -137,6 +137,10 @@ int main(int argc, char **argv) {
         }
         c->memsz = (uint32_t)mb << 20;
     }
+    // Only an explicit low-memory profile shrinks the file cache. Compact builds also
+    // set RN_LOWMEM below for stacks and GPU arenas, even on high-memory desktops.
+    const char *lowmem = getenv("RN_LOWMEM");
+    if (lowmem && !strcmp(lowmem, "1")) setenv("RN_FILECACHE_MB", "24", 0);
 #if RN_GUARD_MEM
 #if RN_MEM_END < 0xffff0000u
     // Compact zero-base profile (2.375 GiB SAB, --compact-mem): bound host thread stacks (2 MB vs 16 MB), file cache (48 MB), and GPU arenas.

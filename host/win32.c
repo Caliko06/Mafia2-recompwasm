@@ -333,15 +333,17 @@ void rn_heap_usage(uint32_t *used, uint32_t *peak) {
     *peak = heap_high;
 }
 
-// Known-zero guest memory. wasm memory starts zeroed, the heap break only grows up and VirtualAlloc's vtop only grows down,
-// and a restore leaves every page a save skipped (the brk..vtop gap among them) at zero. So [brk_hw, vtop) holds zeroes,
-// brk_hw being the highest break since boot or restore, and [fresh_lo, fresh_hi) is the part of the block the last heap_alloc
+// Known-zero guest memory. wasm memory starts zeroed, and a restore leaves every page a save skipped (the brk..vtop gap among
+// them) at zero. So [brk_hw, vtop_lw) holds zeroes, brk_hw being the highest break and vtop_lw the lowest vtop since boot or
+// restore (releasing the lowest region raises vtop again over pages the game wrote: tools/mem/image_hole_test.c), and [fresh_lo, fresh_hi) is the part of the block the last heap_alloc
 // took from it. Zero-fill skips both: writing zeroes there only makes the OS back pages the game may never touch.
-static uint32_t brk_hw, fresh_lo, fresh_hi;
+// VirtualAlloc also serves the hole between mafia2.exe and the first DLL (image_hole below); [hole_hw, hole_hi) is its part
+// never handed out, zero for the same reason.
+static uint32_t brk_hw, vtop_lw, fresh_lo, fresh_hi, hole_lo, hole_hw, hole_hi;
 static void zero_fill(Ctx *c, uint32_t lo, uint32_t hi) {
-    uint32_t zl = brk_hw > brk_ptr ? brk_hw : brk_ptr, zh = heap_base == HEAP_LO ? vtop : 0;
-    for (int pass = 0; pass < 2 && lo < hi; pass++) {
-        uint32_t a = pass ? fresh_lo : zl, b = pass ? fresh_hi : zh;
+    uint32_t zl = brk_hw > brk_ptr ? brk_hw : brk_ptr, zh = heap_base == HEAP_LO ? vtop_lw : 0;
+    for (int pass = 0; pass < 3 && lo < hi; pass++) {
+        uint32_t a = pass == 2 ? hole_hw : pass ? fresh_lo : zl, b = pass == 2 ? hole_hi : pass ? fresh_hi : zh;
         if (a >= b || b <= lo || a >= hi) continue;
         if (a <= lo && b >= hi) return;
         if (a <= lo) { lo = b; continue; }
@@ -382,7 +384,7 @@ static uint32_t heap_alloc(Ctx *c, uint32_t n) {
         return 0;
     }
     uint32_t b = brk_ptr;
-    if (heap_base == HEAP_LO && b + need > brk_hw) { fresh_lo = (b + HDR > brk_hw ? b + HDR : brk_hw); fresh_hi = b + need; }
+    if (heap_base == HEAP_LO && b + need > brk_hw) { fresh_lo = (b + HDR > brk_hw ? b + HDR : brk_hw); fresh_hi = b + need < vtop_lw ? b + need : vtop_lw; }
     st(c, b, need | 1, 4);
     st(c, b + 4, heap_top, 4);           // size of the previous block
     brk_ptr += need;
@@ -427,6 +429,15 @@ static void commit_set(uint32_t lo, uint32_t hi, int on) {
 }
 static int committed(uint32_t q) { return commit_map[q >> 3] >> (q & 7) & 1; }
 static int nregions;
+// The address space between mafia2.exe's image and the first DLL (GOG: 0x01d60000..0x10000000, 226 MB) is free on Windows
+// too. It starts as one free region, so VirtualAlloc fills it before it goes down from the top; that is 226 MB the guest
+// window (RN_GUEST_END, x2w_rs_build.py --compact-mem) does not have to reserve and, on Windows, commit.
+static void image_hole(uint32_t lo, uint32_t hi) {
+    lo = (lo + 0xffffu) & ~0xffffu; hi &= ~0xffffu;
+    if (lo >= hi) return;
+    hole_lo = hole_hw = lo; hole_hi = hi;
+    regions[nregions++] = (Region){lo, hi - lo, 0, 4, 1};
+}
 static uint32_t va_reused_cnt, va_released_cnt;
 static Region *region_at(uint32_t a) {
     for (int k = 0; k < nregions; k++)
@@ -454,6 +465,7 @@ static uint32_t virtual_alloc_mem(Ctx *c, uint32_t sz, uint32_t commit, uint32_t
         }
         va_reused_cnt++;
         zero_fill(c, base, base + sz);
+        if (base < hole_hi && base + sz > hole_hw) hole_hw = base + sz;
         commit_set(base, base + sz, commit);
         return base;
     }
@@ -473,8 +485,9 @@ static uint32_t virtual_alloc_mem(Ctx *c, uint32_t sz, uint32_t commit, uint32_t
         }
         return 0;
     }
-    zero_fill(c, vtop - sz, vtop);                          // a fresh region below vtop is already zero
+    zero_fill(c, vtop - sz, vtop);                          // its part below vtop_lw is already zero
     vtop -= sz;
+    if (vtop < vtop_lw) vtop_lw = vtop;
     regions[nregions++] = (Region){vtop, sz, commit, prot, 0};
     commit_set(vtop, vtop + sz, commit);
     heap_peak(c);
@@ -535,7 +548,7 @@ int win32_dead_ranges(uint32_t (*out)[2], int max) {
         if (HEAP_LO < vtop) out[n][0] = HEAP_LO, out[n++][1] = vtop;
     }
     for (int k = 0; k < nregions && n < max; k++)
-        if (regions[k].free && regions[k].base >= vtop) out[n][0] = regions[k].base, out[n++][1] = regions[k].base + regions[k].size;
+        if (regions[k].free) out[n][0] = regions[k].base, out[n++][1] = regions[k].base + regions[k].size;
     for (int k = 0; k < nregions && n < max; k++) {         // pages of a live reservation never committed (or decommitted)
         if (regions[k].free) continue;
         uint32_t lo = regions[k].base >> 12, hi = (regions[k].base + regions[k].size) >> 12;
@@ -545,8 +558,8 @@ int win32_dead_ranges(uint32_t (*out)[2], int max) {
             out[n][0] = q << 12; out[n++][1] = e << 12; q = e;
         }
     }
-    // [IMAGE_BASE, HEAP_LO) outside the images: free address space on Windows (VirtualAlloc here only goes top down, and
-    // the host puts nothing there), so nothing can have written it.
+    // [IMAGE_BASE, HEAP_LO) outside the images: free address space on Windows. Nothing can have written it, except in the
+    // image hole, whose dead parts the two region loops above have listed.
     if (heap_base == HEAP_LO) {
         uint32_t a = IMAGE_BASE;
         for (;;) {
@@ -555,7 +568,8 @@ int win32_dead_ranges(uint32_t (*out)[2], int max) {
                 uint32_t b = rn_images[i].base & ~0xfffu, e = (rn_images[i].base + rn_images[i].size + 0xfffu) & ~0xfffu;
                 if (e > a && b < nb) nb = b < a ? a : b, ne = e;
             }
-            if (nb > a && n < max) out[n][0] = a, out[n++][1] = nb;
+            uint32_t e = hole_hi > hole_lo && nb == hole_hi ? hole_lo : nb;
+            if (e > a && n < max) out[n][0] = a, out[n++][1] = e;
             if (ne >= HEAP_LO) break;
             a = ne;
         }
@@ -3736,7 +3750,12 @@ void win32_init(Ctx *c, uint32_t image_size) {
         }
     }
     brk_ptr = heap_base;
-    vtop = c->memsz;
+    vtop = vtop_lw = c->memsz;
+    if (heap_base == HEAP_LO && rn_image_count > 1) {
+        uint32_t hi = HEAP_LO;
+        for (uint32_t i = 1; i < rn_image_count; i++) if (rn_images[i].base < hi) hi = rn_images[i].base;
+        image_hole(rn_images[0].base + image_size, hi);
+    }
     st(c, PEB_ADDR + 0x08, IMAGE_BASE, 4);
     st(c, PEB_ADDR + 0x18, 0, 4);             // process heap: set by HeapCreate users
     // RN_ARGS: the game's own switches, "/name [value ...]" (only '/' starts one; census/gog-cmdline.md lists them). The
@@ -3815,8 +3834,10 @@ int win32_snap_load(FILE *f, Ctx *c) {
     atomic_store(&ffwd_bonus, bonus); vclock_us = vus; atomic_store(&ffwd_state, 0);
     if (!SNAP_R(f, brk_ptr) || !SNAP_R(f, vtop) || !SNAP_R(f, heap_top) || !SNAP_R(f, heap_used) || !SNAP_R(f, heap_high) ||
         !SNAP_R(f, heap_base) || !SNAP_R(f, heap_limit) || !SNAP_R(f, bins) || !SNAP_R(f, bin_mask)) return 0;
-    {   uint32_t pre = brk_hw; brk_hw = brk_ptr > pre ? brk_ptr : pre; fresh_lo = fresh_hi = 0; }   // the pre-restore boot's break may be higher
+    {   uint32_t pre = brk_hw; brk_hw = brk_ptr > pre ? brk_ptr : pre; fresh_lo = fresh_hi = 0; if (vtop < vtop_lw) vtop_lw = vtop; }   // the pre-restore boot's break may be higher
     if (!SNAP_R(f, nregions) || nregions < 0 || nregions > MAX_REGIONS || fread(regions, sizeof *regions, (size_t)nregions, f) != (size_t)nregions) return 0;
+    for (int k = 0; k < nregions; k++)              // like brk_hw: the higher of this boot's mark and the save's
+        if (!regions[k].free && regions[k].base < hole_hi && regions[k].base + regions[k].size > hole_hw) hole_hw = regions[k].base + regions[k].size;
     memset(commit_map, 0, sizeof commit_map);
     if (fread(commit_map, 1, c->memsz >> 15, f) != (c->memsz >> 15)) return 0;
     if (!SNAP_R(f, hsz) || hsz != sizeof(Handle)) return 0;

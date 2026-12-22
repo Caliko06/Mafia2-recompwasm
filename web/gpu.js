@@ -1000,13 +1000,23 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     try { device.queue.writeBuffer(pb, 0, M.HEAPU8, 0, 4); } catch { sabWriteOk = false; note('sabwrite', 'queue.writeBuffer rejects SharedArrayBuffer: using slice copy fallback'); }
     pb.destroy();
   }
+  // Reusable non-SAB staging buffer for browsers where queue.writeBuffer/writeTexture reject SharedArrayBuffer
+  // (measured on Firefox 160.0.1 wgpu: avoids ~80 MB/s of per-call u8.slice() GC churn).
+  let sabScratch = new Uint8Array(0);
+  const copyFromSab = (u8, off, len) => {
+    if (len > sabScratch.byteLength) sabScratch = new Uint8Array(len > (8 << 20) ? len : Math.max(len, sabScratch.byteLength * 2, 65536));
+    const view = sabScratch.subarray(0, len);
+    view.set(u8.subarray(off, off + len));
+    if (sabScratch.byteLength > (8 << 20) && len <= (2 << 20)) sabScratch = new Uint8Array(2 << 20);
+    return view;
+  };
   const qWriteBuf = (buf, off, u8, srcOff, size) => {
     cumStats.wbCalls++; cumStats.wbBytes += size;
     if (sabWriteOk || !(u8.buffer instanceof SharedArrayBuffer)) device.queue.writeBuffer(buf, off, u8, srcOff, size);
-    else device.queue.writeBuffer(buf, off, u8.slice(srcOff, srcOff + size));
+    else device.queue.writeBuffer(buf, off, copyFromSab(u8, srcOff, size));
   };
   const qWriteTex = (dst, u8, off, len, layout, size) => {
-    const src = (sabWriteOk || !(u8.buffer instanceof SharedArrayBuffer)) ? u8.subarray(off, off + len) : u8.slice(off, off + len);
+    const src = (sabWriteOk || !(u8.buffer instanceof SharedArrayBuffer)) ? u8.subarray(off, off + len) : copyFromSab(u8, off, len);
     device.queue.writeTexture(dst, src, layout, size);
   };
 
@@ -1206,6 +1216,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         if (feelRafs.length >= 2400) feelRafs.shift();
         feelRafs.push([+feelNow().toFixed(3), +(t + feelOffset).toFixed(3), paceDues.length, pacePerV]);
       }
+      if (paceHeld && t >= paceHeld.at - period / 2) drawHeld();
       paceRun(Math.max(t, performance.now()), true); // release due slot directly at hardware vsync (0 setTimeout jitter)
       if (iv.length === 32) {
         iv.sort((x, y) => x - y);
@@ -1256,13 +1267,24 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     if (s <= lastSlot + step - 0.5 * period) return up;             // that slot is too close to the last released frame
     return (g50 > step || now - s + g50 + p50 + 1 <= lead) ? s : up;
   }
+  // Vsyncs after its release at which a frame is drawn when step > period (30 fps preset). A frame takes the screen at the
+  // first vsync after it is done, so frames of 14 and 18 ms released 33.3 ms apart showed 16.7 / 50 ms apart: the releases
+  // were even, the picture was not. Every frame now waits for the vsync the slowest of the last 64 needed (`ready`:
+  // release to GPU done, ms). 0 when they all make the first vsync, and always 0 at step == period.
+  function holdVsyncs(ready, period, step) {
+    return ready.length < 8 ? 0 : Math.min(Math.round(step / period) - 1, Math.floor((Math.max(...ready) + 1.5) / period));
+  }
   // PACE-DECIDE-END
+  const readyQ = [];
+  let paceHeld = null;                            // {at: vsync slot, draw}: a finished frame not on the canvas yet
+  const drawHeld = () => { const f = paceHeld; paceHeld = null; if (f && !lost) f.draw(); };
   const paceRun = (nowArg, fromRaf) => {
     const now = nowArg || performance.now();
     const rafDirect = fromRaf && pacePhi === 0;
     const tol = rafDirect ? 2.5 : (jitOn ? 0.6 : 0.5);
     let released = false;
     while (paceDues.length && paceDues[0] <= now + tol) {
+      if (paceHeld) drawHeld();                   // no rAF came: before the guest draws over the back buffer
       paceDues.shift(); paceRel = now; shown(); released = true;
       if (feelOn) {
         const sr = feelPacedFifo.shift();
@@ -1510,7 +1532,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
           rt.screenBind = device.createBindGroup({ layout: screenBgl,
             entries: [{ binding: 0, resource: targetView(rt, 0, 0) }, { binding: 1, resource: lut.createView() }, { binding: 2, resource: screenSampler }] });
         }
-        capInfo = feelAfterScreen(enc(), rt.fmt === 'bgra8unorm' ? rt.tex : null, rt.screenBind, w, th, (frameNo + 1) >>> 0);
+        capInfo = feelAfterScreen(enc(), rt.fmt === 'bgra8unorm' ? rt.tex : null, rt.screenBind, w, th, (feelRec?.presId ?? frameNo + 1) >>> 0);
       }
     }
     const curTotDraws = (cumStats.bundleDraws || 0) + (cumStats.directDraws || 0);
@@ -1638,6 +1660,13 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     let usage = GPUTextureUsage.TEXTURE_BINDING;
     if (!depth) usage |= GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
     if (img.bc && (img.w % 4 || img.h % 4)) { note('bcsize', 'BC texture size not a multiple of 4: rounded up'); img.w = img.w + 3 & ~3; img.h = img.h + 3 & ~3; }
+    // Safari 26/WebKit rejects compressed textures with mip levels smaller than 4x4 (2x2, 1x1) or non-block-aligned mips.
+    if (img.bc && img.levels > 1) {
+      let maxL = 1;
+      while (maxL < img.levels && (img.w >> maxL) >= 4 && (img.h >> maxL) >= 4 &&
+             ((img.w >> maxL) & 3) === 0 && ((img.h >> maxL) & 3) === 0) maxL++;
+      img.levels = maxL;
+    }
     if (o.target && img.dim !== '3d') usage |= GPUTextureUsage.RENDER_ATTACHMENT;
     if (depth) usage |= GPUTextureUsage.RENDER_ATTACHMENT;
     const viewFormats = SRGB[img.fmt] ? [SRGB[img.fmt]] : [];
@@ -1924,7 +1953,18 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const modCache = new Map();                       // hash -> {m, n}, least recently used first
   const MOD_BUDGET = (opts.modBudget || (IS_WEBKIT ? 16384 : 2048)) << 10;   // WebKit: 16 MB (see IS_WEBKIT)                       // 256 KB (4ad7580) was the only change from gen5 to gen5m, the build the maintainer
   // found atrocious in the first seconds of a chapter (2026-12-17 diag); every evicted module is recompiled in the GPU process.
-  let modBytes = 0;
+  let modBytes = 0, modSweepAt = 0;
+  // Per-module idle expiry: keeps the full 2 MB burst cache during chapter-entry storms while freeing Tint IR
+  // (~1 MB/module in Chrome's GPU process) for modules untouched for 15 s, even while driving (-375 MB GPU RAM).
+  function sweepModCache(now) {
+    if (IS_WEBKIT || now - modSweepAt < 2000) return;
+    modSweepAt = now;
+    const cut = now - 15000;
+    for (const [k, v] of modCache) {
+      if (v.t > cut) break;
+      modCache.delete(k); modBytes -= v.n;
+    }
+  }
   const cumStats = { modHits: 0, modMisses: 0, bootPrewarm: 0, stagePrewarm: 0, prehits: 0, inFlightHits: 0, packetAsync: 0, syncFallbacks: 0, skipped: 0,
     bundleHits: 0, bundleMisses: 0, bundleBuilds: 0, bundleFirstSeen: 0, bundleDraws: 0, directDraws: 0, execBundles: 0,
     discardColor: 0, discardDepth: 0, discardStencil: 0, preStageCopies: 0, discardRenames: 0,
@@ -1946,12 +1986,12 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const scopeLost = () => {};          // popErrorScope rejects only when the device is gone; device.lost reports that once
   function shaderMod(code, h = objHash(code)) {
     let e = modCache.get(h);
-    if (e) { pk.modHits++; cumStats.modHits++; modCache.delete(h); modCache.set(h, e); return e.m; }
+    if (e) { pk.modHits++; cumStats.modHits++; e.t = performance.now(); modCache.delete(h); modCache.set(h, e); return e.m; }
     pk.modMisses++; cumStats.modMisses++;
     device.pushErrorScope('validation');
     const m = device.createShaderModule({ code });
     device.popErrorScope().then(e => { if (e) report(`gpu.js: shader module ${h}: ${e.message}`); }, scopeLost);
-    modCache.set(h, { m, n: code.length });
+    modCache.set(h, { m, n: code.length, t: performance.now() });
     modBytes += code.length;
     for (const [k, v] of modCache) {
       if (modBytes <= MOD_BUDGET || v.m === m) break;
@@ -4002,6 +4042,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     if (img.tex && img.used === ps_.encN) flushEnc();
     img.gen++;
     const level = h[a + 1], layer = h[a + 2], x = h[a + 3], y = h[a + 4];
+    if (level >= img.levels) return;
     let w = h[a + 5], th = h[a + 6];
     const d = Math.max(1, h[a + 7]), bpr = h[a + 8], p = blob + h[a + 9];
     const rows = (img.bc || img.bcSw) ? Math.ceil(th / 4) : th;
@@ -4423,6 +4464,8 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   }
   let feelCurPkt = null, feelCurPresRec = null;
   function run(slot) {
+    sweepModCache(performance.now());
+    if (paceHeld) drawHeld();
     views();
     const h = M.HEAPU32, u8 = M.HEAPU8, f32 = M.HEAPF32, s = box + B_SLOT + slot * B_SLOTN;
     const blob = h[s + 8], end = (h[s] >>> 2) + h[s + 1];
@@ -4545,7 +4588,11 @@ async function openGpu(M, canvas, report, onFirst, opts) {
           if (feelRec) feelRec.t_shown = feelRec.t_submit;
           if (releaseGate) notifySettle({ state: 'ready', pending: 0 });
         } else if (presentMode === 'paced') {
-          presentDirect(rt, w, th, true, feelRec, gateHold);
+          // paceDue is still the slot this frame was released on. The guest sleeps until the next one, so `rt` stays as it is.
+          const live = step > period && !jitOn && pacePhi === 0 && !gateHold && !firstFrame && !paceDues.length && performance.now() - vsyncT < 2 * period;
+          const at = paceDue + (live ? holdVsyncs(readyQ, period, step) : 0) * period;
+          const draw = () => presentDirect(rt, w, th, true, feelRec, gateHold);
+          if (at > paceDue && performance.now() < at + 1 && vsyncT < at - period / 2) { flushEnc(); paceHeld = { at, draw }; } else draw();
           if (releaseGate) notifySettle({ state: 'ready', pending: 0 });
           // The next display slot: one period after the last, never behind now - period (a slow frame resets the phase, no burst).
           // Never more than two slots ahead, so a fast-forward (host RN_FFWD_UNTIL_S, no screen wait) cannot bank waiting time.
@@ -4556,6 +4603,10 @@ async function openGpu(M, canvas, report, onFirst, opts) {
             if (jitOn && gMs < 40) {
               jitGuestQ.push(gMs);
               if (jitGuestQ.length > 32) jitGuestQ.shift();
+            }
+            if (step > period && !jitOn) {
+              const rel = paceRel;
+              device.queue.onSubmittedWorkDone().then(() => { readyQ.push(performance.now() - rel); if (readyQ.length > 64) readyQ.shift(); }, () => {});
             }
           }
           pacePres = now;
@@ -4576,7 +4627,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
             pacePhi = candPhi;
           } else {
             // step > period (light preset, 30 fps): the guest has the whole step until the slot after its release.
-            pacePhi = (opts.pll !== false && paceWork < step * 0.62) ? 0 : (((period * 0.5 - 0.5 - paceWork) % period) + period) % period;
+            pacePhi = (opts.pll !== false && paceWork < step * (step > period ? 0.75 : 0.62)) ? 0 : (((period * 0.5 - 0.5 - paceWork) % period) + period) % period;
           }
           let minSlot;
           if (jitCatch) {

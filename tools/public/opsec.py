@@ -19,7 +19,7 @@ import argparse, os, re, shutil, subprocess, sys
 from pathlib import Path
 
 TEXT_EXT = {'.c', '.h', '.inc', '.js', '.mjs', '.py', '.sh', '.rs', '.toml', '.md', '.txt', '.tsv', '.json', '.html', '.css', '.lock', '.req',
-            '.wgsl', '.s', '.asm', '.yml', '.yaml', '.cfg', '.ld', '.def', '.csv', '.lua', '.env.example'}
+            '.wgsl', '.s', '.asm', '.yml', '.yaml', '.cfg', '.ld', '.def', '.csv', '.lua', '.env.example', '.webmanifest'}
 TEXT_NAMES = {'LICENSE', 'Makefile', '.gitignore', '.gitattributes', 'README', 'CONTRIBUTING'}
 IMAGE_OK = ('docs/img/',)
 IMAGE_EXT = {'.png', '.jpg', '.jpeg', '.webp', '.svg'}

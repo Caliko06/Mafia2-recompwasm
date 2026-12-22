@@ -208,7 +208,9 @@ function startInput(M, canvas, report, opts = {}) {
     try {
       const p = req.call(canvas, { unadjustedMovement: true });
       if (p && typeof p.catch === 'function') {
-        p.catch(() => { try { Promise.resolve(req.call(canvas)).catch(() => {}); } catch {} });
+        // A browser that refuses the option gets a plain request. One that refuses the lock itself (Chrome right after Esc) does
+        // not: the second refusal made two lockFails of one click, and the next click fired a shot instead of capturing.
+        p.catch(e => { if (!/^(NotAllowed|Security)Error$/.test(e?.name)) try { Promise.resolve(req.call(canvas)).catch(() => {}); } catch {} });
       }
     } catch {
       try { Promise.resolve(req.call(canvas)).catch(() => {}); } catch {}

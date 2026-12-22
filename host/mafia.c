@@ -252,6 +252,7 @@ typedef struct {
 
 static PhysxGpuRing physx_ring = { .ctrl = { 0x50584750, 1, 0, 0, 0, 0, 0, (int32_t)0xd0000000u, 64 << 20, PG_RING_CAP_N, PG_ENTRY_W * 4, 0, 0, 0, 0, 0 } };
 static uint32_t physx_sync_seq;
+static int physx_dirty, physx_sync_waiters;   // protected by the host lock, including across snapshot requests
 
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
@@ -288,23 +289,31 @@ static void physx_ring_wait_ready(void) {
 #endif
 }
 
-static void physx_ring_push(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
-                            uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6,
-                            const uint8_t *arg_blob, uint32_t arg_bytes) {
-    physx_ring_wait_ready();
-    if (__atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE) != 1) return;
+static int physx_ring_push(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
+                           uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6,
+                           const uint8_t *arg_blob, uint32_t arg_bytes) {
+    if (op != PG_OP_SYNC) physx_ring_wait_ready();  // sync callers already checked readiness
+    if (__atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE) != 1) return 0;
     uint32_t head = (uint32_t)__atomic_load_n(&physx_ring.ctrl[3], __ATOMIC_RELAXED);
 #ifdef __EMSCRIPTEN__
-    for (int spins = 0; spins < 200; spins++) {
+    for (int spins = 0; ; spins++) {
         uint32_t tail = (uint32_t)__atomic_load_n(&physx_ring.ctrl[4], __ATOMIC_ACQUIRE);
         if (head - tail < PG_RING_CAP_N - 2u) break;
+        if (spins == 200) {
+            if (head - tail >= PG_RING_CAP_N) return 0;  // never overwrite an unread entry
+            break;
+        }
         emscripten_futex_wake(&physx_ring.ctrl[3], 1);
         int held = !rn_par || rn_hl_held;
         if (held) gil_release();
         emscripten_futex_wait(&physx_ring.ctrl[4], (int32_t)tail, 10.0);
         if (held) gil_acquire();
+        // Present may have posted a snapshot fence while this producer was asleep.
+        head = (uint32_t)__atomic_load_n(&physx_ring.ctrl[3], __ATOMIC_RELAXED);
     }
 #endif
+    if (op == PG_OP_SYNC) a0 = ++physx_sync_seq;  // assign in publication order, after any lock release
+    physx_dirty = op != PG_OP_SYNC;
     uint32_t *e = physx_ring.entries[head & (PG_RING_CAP_N - 1u)];
     e[0] = op; e[1] = a0; e[2] = a1; e[3] = a2; e[4] = a3; e[5] = a4; e[6] = a5; e[7] = a6;
     if (arg_blob && arg_bytes) {
@@ -313,24 +322,48 @@ static void physx_ring_push(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
         memcpy(&e[8], arg_blob, n);
     }
     __atomic_store_n(&physx_ring.ctrl[3], (int32_t)(head + 1u), __ATOMIC_RELEASE);
-    // OP_ALLOC happens at boot (before the first SYNC): wake the now-tickless worker so the arena resize and log
-    // are processed promptly instead of waiting for the first frame's synchronize.
-    if (op == PG_OP_ALLOC) {
+    if (op == PG_OP_SYNC) __atomic_store_n(&physx_ring.ctrl[5], (int32_t)a0, __ATOMIC_RELEASE);
 #ifdef __EMSCRIPTEN__
-        emscripten_futex_wake(&physx_ring.ctrl[3], 1);
+    // ALLOC precedes the first sync at boot. Both must wake the tickless worker.
+    if (op == PG_OP_ALLOC || op == PG_OP_SYNC) emscripten_futex_wake(&physx_ring.ctrl[3], 1);
 #endif
+    return 1;
+}
+
+static int physx_post_sync(void) {
+    return physx_ring_push(PG_OP_SYNC, 0, 0, 0, 0, 0, 0, 0, NULL, 0);
+}
+
+// The worker can consume every ring entry and still have pending D2H writes. Only
+// PG_SYNC_DONE is published after those writes. No ring state survives a fresh load.
+int physx_snap_ready(void) {
+    if (!cuda_gpu_exec()) return 1;
+    if (physx_sync_waiters) return 0;  // even an acknowledged waiter still needs the host lock
+    if (physx_dirty) {
+        // Do not block in the normal ring-full/worker-init waits on the Present thread.
+        uint32_t head = __atomic_load_n(&physx_ring.ctrl[3], __ATOMIC_RELAXED);
+        uint32_t tail = __atomic_load_n(&physx_ring.ctrl[4], __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE) != 1) return 0;
+        if (head - tail >= PG_RING_CAP_N - 2u) {
+#ifdef __EMSCRIPTEN__
+            emscripten_futex_wake(&physx_ring.ctrl[3], 1);
+#endif
+            return 0;
+        }
+        if (!physx_post_sync()) return 0;
     }
+    return (uint32_t)__atomic_load_n(&physx_ring.ctrl[6], __ATOMIC_ACQUIRE) == physx_sync_seq;
 }
 
 static void physx_ring_sync(void) {
+    if (!physx_dirty && (uint32_t)__atomic_load_n(&physx_ring.ctrl[6], __ATOMIC_ACQUIRE) == physx_sync_seq) return;
     physx_ring_wait_ready();
     if (__atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE) != 1) return;
-    uint32_t seq = ++physx_sync_seq;
-    physx_ring_push(PG_OP_SYNC, seq, 0, 0, 0, 0, 0, 0, NULL, 0);
-    __atomic_store_n(&physx_ring.ctrl[5], (int32_t)seq, __ATOMIC_RELEASE);
+    if (!physx_post_sync()) return;
 #ifdef __EMSCRIPTEN__
-    emscripten_futex_wake(&physx_ring.ctrl[3], 1);
+    uint32_t seq = physx_sync_seq;
     int held = !rn_par || rn_hl_held;
+    physx_sync_waiters++;
     if (held) gil_release();
     for (int tries = 0; tries < 200; tries++) {
         int32_t done = __atomic_load_n(&physx_ring.ctrl[6], __ATOMIC_ACQUIRE);
@@ -338,6 +371,7 @@ static void physx_ring_sync(void) {
         emscripten_futex_wait(&physx_ring.ctrl[6], done, 25.0);
     }
     if (held) gil_acquire();
+    physx_sync_waiters--;
     if ((uint32_t)__atomic_load_n(&physx_ring.ctrl[6], __ATOMIC_ACQUIRE) < seq) {
         static int tmo;
         if (tmo++ < 5) rn_log("physx-gpu: WARN sync #%u timed out waiting for worker", seq);

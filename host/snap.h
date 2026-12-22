@@ -34,6 +34,7 @@ int files_snap_save(FILE *f);   int files_snap_load(FILE *f, Ctx *c);
 int threads_snap_save(FILE *f); int threads_snap_load(FILE *f, Ctx *c);
 int d3d9_snap_save(FILE *f);    int d3d9_snap_load(FILE *f, Ctx *c);
 // host/threads.c: 1 when every guest thread but the caller can be resumed from its guest stack (why says which cannot)
+int physx_snap_ready(void);                         // host/mafia.c: no outstanding worker writes or sync waiters
 int threads_quiesced(char *why, size_t n);
 int threads_check_stacks(void);                     // snap_check_stack on every thread a restore resumes
 void threads_snap_start(void);                     // after every section: the restored threads start running

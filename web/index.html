@@ -3,28 +3,37 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
-<link rel="icon" href="data:,">
-<title>Mafia II in the browser</title>
-<meta name="description" content="Mafia II lifted from 10 x86 PE binaries to WebAssembly and WebGPU. Runs in a browser tab with Quick Save and controller support. No emulator.">
+<meta name="theme-color" content="#000000">
+<meta name="robots" content="index, follow, max-image-preview:large">
+<title>Play Mafia II (Mafia 2) in Your Browser | Mafia2.cc</title>
+<meta name="description" content="Play the original Mafia II (PC, 2010) in a desktop browser tab. No download, no emulator: Empire Bay, story chapters, quick saves and controller support.">
 <meta name="author" content="Angel Miranda (@Caliko06)">
 <link rel="author" href="https://angelmiranda.dev/">
 <link rel="canonical" href="https://mafia2.cc/">
+<link rel="alternate" type="text/plain" href="/llms.txt">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/icon-48.png" type="image/png" sizes="48x48">
+<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="Mafia II in the browser">
-<meta property="og:title" content="Mafia II in the browser">
-<meta property="og:description" content="Mafia II lifted from 10 x86 PE binaries to WebAssembly and WebGPU. Runs in a browser tab with Quick Save and controller support. No emulator.">
+<meta property="og:site_name" content="Mafia2.cc">
+<meta property="og:locale" content="en_US">
+<meta property="og:title" content="Play Mafia II (PC, 2010) in your browser">
+<meta property="og:description" content="The original PC game in a desktop browser tab: Empire Bay, story chapters, quick saves and controller support. No download, no emulator.">
 <meta property="og:url" content="https://mafia2.cc/">
-<meta property="og:image" content="https://mafia2.cc/og/mafia2.webp">
-<meta property="og:image:type" content="image/webp">
+<meta property="og:image" content="https://mafia2.cc/og/mafia2.jpg">
+<meta property="og:image:type" content="image/jpeg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Vito Scaletta in a burning office in Chinatown: a frame of Mafia II running in a browser tab">
+<meta property="og:image:alt" content="Vito Scaletta in a burning office in Chinatown, running live in a browser tab at mafia2.cc">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Mafia II in the browser">
-<meta name="twitter:description" content="Mafia II lifted from 10 x86 PE binaries to WebAssembly and WebGPU. Runs in a browser tab with Quick Save and controller support. No emulator.">
-<meta name="twitter:image" content="https://mafia2.cc/og/mafia2.webp">
-<meta name="twitter:image:alt" content="Vito Scaletta in a burning office in Chinatown: a frame of Mafia II running in a browser tab">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"VideoGame","name":"Mafia II in the browser","url":"https://mafia2.cc/","description":"Mafia II lifted from 10 x86 PE binaries to WebAssembly and WebGPU. Runs in a browser tab with Quick Save and controller support. No emulator.","image":"https://mafia2.cc/og/mafia2.webp","gamePlatform":["Web browser","WebAssembly","WebGPU"],"applicationCategory":"Game","operatingSystem":"Windows, macOS, Linux, ChromeOS","playMode":"SinglePlayer","inLanguage":"en","author":{"@type":"Person","@id":"https://angelmiranda.dev/#person","name":"Angel Miranda","alternateName":"Caliko06","url":"https://angelmiranda.dev/"}}</script>
+<meta name="twitter:creator" content="@Caliko06">
+<meta name="twitter:title" content="Play Mafia II (PC, 2010) in your browser">
+<meta name="twitter:description" content="The original PC game in a desktop browser tab: Empire Bay, story chapters, quick saves and controller support. No download, no emulator.">
+<meta name="twitter:image" content="https://mafia2.cc/og/mafia2.jpg">
+<meta name="twitter:image:alt" content="Vito Scaletta in a burning office in Chinatown, running live in a browser tab at mafia2.cc">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"WebSite","@id":"https://mafia2.cc/#website","name":"Mafia2.cc","alternateName":["Mafia II in the browser","Mafia 2 in the browser","mafia2.cc"],"url":"https://mafia2.cc/","inLanguage":"en","publisher":{"@id":"https://angelmiranda.dev/#person"}},{"@type":["VideoGame","SoftwareApplication"],"@id":"https://mafia2.cc/#game","name":"Mafia II in the browser","alternateName":"Mafia 2 in the browser","url":"https://mafia2.cc/","description":"Play the original Mafia II (PC, 2010) in a desktop browser tab. 130,476 x86 functions across 10 PE binaries statically recompiled to WebAssembly and WebGPU by Angel Miranda (Caliko06), no emulator.","image":"https://mafia2.cc/og/mafia2.jpg","screenshot":["https://mafia2.cc/og/mafia-2-in-browser-tab.jpg","https://mafia2.cc/og/mafia-2-browser-chinatown-shootout.jpg","https://mafia2.cc/og/mafia-2-browser-driving.jpg","https://mafia2.cc/og/mafia-2-webassembly-log.jpg"],"gamePlatform":["Web browser","WebAssembly","WebGPU"],"applicationCategory":"GameApplication","operatingSystem":"Any (modern desktop browser with WebGPU)","playMode":"SinglePlayer","inLanguage":"en","isAccessibleForFree":true,"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"author":{"@id":"https://angelmiranda.dev/#person"}},{"@type":"Person","@id":"https://angelmiranda.dev/#person","name":"Angel Miranda","alternateName":["Caliko06","@Caliko06","Miranda"],"jobTitle":"Reverse Engineer & Systems Engineer","url":"https://angelmiranda.dev/"}]}</script>
 <style>
   * { box-sizing:border-box }
   :root {
@@ -273,6 +282,7 @@
     <dt>F7 / Chapter</dt><dd>Jump chapter in-game (no reload)</dd>
     <dt>F10 / diag</dt><dd>Download diagnostic telemetry JSON</dd>
     <dt>F11</dt><dd>Toggle fullscreen</dd>
+    <dt>F4 / pad</dt><dd>Controller remap (press any pad button first; close Steam Input on Windows if captured)</dd>
     <dt>Defaults</dt><dd>RN_GPU_QUEUED, RN_PHYSX_GPU=1, gpupace=jit; ?env= / ?gpupace=off / ?physxgpu=0 override</dd>
   </dl>
 </div>
@@ -290,6 +300,7 @@
   </div>
 </div>
 <div id="logDrawer"><pre id="log" tabindex="0"></pre></div>
+<noscript><div style="position:fixed;inset:0;z-index:99;display:grid;place-items:center;padding:24px;background:#000;color:#ece3d0;font:16px/1.6 Georgia,serif;text-align:center"><div style="max-width:560px"><h1 style="margin:0 0 12px;font-size:26px">Mafia II in the Browser</h1><p>Original 2010 PC release statically recompiled from 10 x86 PE binaries (130,476 functions) to WebAssembly and WebGPU by <a href="https://angelmiranda.dev/" style="color:#ece3d0">Angel Miranda (Caliko06)</a>, no emulator. Enable JavaScript and WebGPU in a desktop browser to play.</p><p><a href="/how-it-works/" style="color:#ece3d0">How it works</a> · <a href="/faq/" style="color:#ece3d0">FAQ</a> · <a href="https://angelmiranda.dev/updates/mafia-2-in-the-browser/" style="color:#ece3d0">Engineering writeup</a> · <a href="/llms.txt" style="color:#ece3d0">llms.txt</a></p></div></div></noscript>
 <script src="rum.js"></script>
 <script src="smaa_ace.js"></script>
 <script src="gpu.js"></script>

@@ -10,6 +10,8 @@
 // the listing and the boot pack are shared. A tester's m2r=-1 runs the canary even at 0 %.
 // Both cohorts get the same anonymous session beacon (BEACON below, injected into index.html) posting to /t, stored in
 // the private bucket mafia2-telemetry by day; no address and no id that outlives the page are kept.
+import { ROBOTS_TXT, SITEMAP_XML, LLMS_TXT, INDEXNOW_KEY, HOW_IT_WORKS_HTML, HOW_IT_WORKS_MD, FAQ_HTML, FAQ_MD } from './seo_pages.js';
+
 const PROGRAM = p => p === 'index.html' || p.startsWith('out/') || /^[^/]+\.js$/.test(p);
 const cookie = (req, name) => (new RegExp(`(?:^|;\\s*)${name}=([\\w.-]+)`).exec(req.headers.get('cookie') || '') || [])[1];
 function cohort(req, env, path) {
@@ -61,19 +63,41 @@ export default {
       'Cross-Origin-Resource-Policy': 'same-origin',
       'Accept-Ranges': 'bytes',
     });
+    // One address for the site: www and plain http go to https://mafia2.cc (WebGPU and shared memory need https anyway).
+    const u = new URL(req.url);
+    if (u.hostname === 'www.mafia2.cc' || (u.hostname === 'mafia2.cc' && u.protocol === 'http:')) return Response.redirect(`https://mafia2.cc${u.pathname}${u.search}`, 301);
     let path;
     try { path = decodeURIComponent(new URL(req.url).pathname.slice(1)) || 'index.html'; }
     catch { return new Response('bad path', { status: 400, headers: base }); }
     if (path === 't' && req.method === 'POST') return telemetry(req, env);
     if (req.method !== 'GET' && req.method !== 'HEAD') return new Response('method not allowed', { status: 405, headers: base });
-    // Crawlers: one page. The share picture (og/) is read from other sites, so it alone is not same-origin.
-    if (path === 'robots.txt' || path === 'sitemap.xml') {
-      base.set('Content-Type', path === 'robots.txt' ? 'text/plain; charset=utf-8' : 'application/xml; charset=utf-8'); base.set('Cache-Control', 'public, max-age=86400');
-      const body = path === 'robots.txt' ? 'User-agent: *\nAllow: /$\nAllow: /og/\nDisallow: /\nSitemap: https://mafia2.cc/sitemap.xml\n'
-        : '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://mafia2.cc/</loc></url></urlset>\n';
+    // Crawlers & LLM search docs: robots.txt, sitemap.xml, llms.txt, /how-it-works/ (+ .md), /faq/ (+ .md).
+    if (path === 'how-it-works' || path === 'faq') return Response.redirect(`https://mafia2.cc/${path}/`, 301);
+    const SEO_ROUTES = {
+      'robots.txt': ['text/plain; charset=utf-8', ROBOTS_TXT, null],
+      'sitemap.xml': ['application/xml; charset=utf-8', SITEMAP_XML, null],
+      'llms.txt': ['text/plain; charset=utf-8', LLMS_TXT, null],
+      [`${INDEXNOW_KEY}.txt`]: ['text/plain; charset=utf-8', INDEXNOW_KEY, null],
+      'how-it-works/': ['text/html; charset=utf-8', HOW_IT_WORKS_HTML, null],
+      'how-it-works/index.html': ['text/html; charset=utf-8', HOW_IT_WORKS_HTML, null],
+      'how-it-works.md': ['text/markdown; charset=utf-8', HOW_IT_WORKS_MD, 'https://mafia2.cc/how-it-works/'],
+      'faq/': ['text/html; charset=utf-8', FAQ_HTML, null],
+      'faq/index.html': ['text/html; charset=utf-8', FAQ_HTML, null],
+      'faq.md': ['text/markdown; charset=utf-8', FAQ_MD, 'https://mafia2.cc/faq/'],
+    };
+    if (SEO_ROUTES[path]) {
+      const [ct, body, canon] = SEO_ROUTES[path];
+      base.set('Content-Type', ct);
+      base.set('Cache-Control', 'public, max-age=3600');
+      base.set('Cross-Origin-Resource-Policy', 'cross-origin');
+      if (canon) {
+        base.set('X-Robots-Tag', 'noindex');
+        base.set('Link', `<${canon}>; rel="canonical"`);
+      }
       return new Response(req.method === 'HEAD' ? null : body, { headers: base });
     }
-    if (path.startsWith('og/')) base.set('Cross-Origin-Resource-Policy', 'cross-origin');
+    const isPublicMeta = path.startsWith('og/') || path === 'favicon.ico' || path === 'icon-48.png' || path === 'icon-192.png' || path === 'apple-touch-icon.png' || path === 'site.webmanifest';
+    if (isPublicMeta) base.set('Cross-Origin-Resource-Policy', 'cross-origin');
     if (path === '__m2b.js') {
       base.set('Content-Type', 'text/javascript'); base.set('Cache-Control', 'no-cache');
       return new Response(req.method === 'HEAD' ? null : BEACON, { headers: base });

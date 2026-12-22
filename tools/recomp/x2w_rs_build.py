@@ -597,11 +597,13 @@ def build_rust_10img(
     base, guest_end = guest_window()
     mem_end = 0xffff0000
     if compact_mem:
-        # Low-RAM zero-base profile: the guest keeps the 2 GiB user space mafia2.exe has natively (not large-address-aware,
-        # PE characteristics 0x103) + 384 MiB host = 2,432 MiB (2.375 GiB) SAB. The 1,152 MiB guest this profile had ran out
-        # of address space after ~9 min of free roam (heap + VirtualAlloc reach 1,092 MiB 69 s into chapter 2).
-        guest_end = 0x80000000
-        mem_end = 0x98000000
+        # Low-RAM zero-base profile: 1,536 MiB guest + 384 MiB host = 1,920 MiB (30,720 pages), all of it commit charge on
+        # Windows. Guest: images end at 0x11000000 (272 MiB), and VirtualAlloc fills the 226 MiB hole below PhysXCore first
+        # (host/win32.c image_hole), which leaves 1,490 MiB for heap + VirtualAlloc. Highest use measured: 945 MiB (heap 400 +
+        # VirtualAlloc 545, quality preset). The 1,152 MiB window of 2026-12-14 had 880 MiB and no hole, and ran out at
+        # 549 s. Host: 340 MiB measured after a Quick Save, so 384 stays. tools/mem/image_hole_test.sh replays these sizes.
+        guest_end = 0x60000000
+        mem_end = 0x78000000
     mem_defines = [f"-DRN_GUEST_END={hex(guest_end)}u", f"-DRN_MEM_END={hex(mem_end)}u"] if compact_mem else []
     bases, heap_lo = target.bases()
 

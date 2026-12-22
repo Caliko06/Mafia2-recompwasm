@@ -381,13 +381,23 @@ void snap_after_api(Ctx *c, uint32_t api) {
     uint64_t t0 = mono_us();
     int ok;
     if (rn_par) {                                   // caller holds the host lock; guest code may run on other threads
+        uint64_t until = t0 + (req_path[0] ? 60000 : 1000000);
+        // cudaThreadSynchronize releases the host lock to wait for the worker, then
+        // needs it back to return to guest code. Let it reach an ordinary resumable
+        // wait BEFORE setting rn_snap_stop (which holds threads on API return).
+        while (!physx_snap_ready() && mono_us() < until) {
+            struct timespec ts = {0, 200000};
+            gil_release();
+            nanosleep(&ts, NULL);
+            gil_acquire();
+        }
         rn_snap_stop = 1;
-        uint64_t until = mono_us() + (req_path[0] ? 60000 : 1000000);    // a page's Quick Resume save never stalls play long
         while (!(ok = threads_quiesced(why, sizeof why)) && mono_us() < until) {
             struct timespec ts = {0, 200000};
             nanosleep(&ts, NULL);
         }
     } else ok = threads_quiesced(why, sizeof why);  // the GIL: every other thread is already inside an API
+    if (ok && !physx_snap_ready()) { snprintf(why, sizeof why, "PhysX worker still draining"); ok = 0; }
     double q_ms = ms_since(t0);
     if (ok) {
         rn_log("snap: quiesced at Present %u in %.2f ms (try %u); saving", presents, q_ms, tries + 1);

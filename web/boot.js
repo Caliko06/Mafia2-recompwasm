@@ -19,7 +19,9 @@ const qs = new URLSearchParams(location.search);
 // every GPURenderBundle (an indirect command buffer, ~60 KB) until the JS wrapper is collected, which is +1.7 GB of GPU memory
 // by 2 minutes into Chapter 2 and a slower frame. ?bundle=1 forces them on, ?bundle=0 / ?nobundle=1 forces them off.
 const isWebKit = /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium/.test(navigator.userAgent);
-const noBundle = qs.get('nobundle') === '1' || qs.get('bundle') === '0' || (isWebKit && qs.get('bundle') !== '1');
+const forceBundle = qs.get('bundle') === '1';
+let noBundle = qs.get('nobundle') === '1' || qs.get('bundle') === '0' || (isWebKit && !forceBundle);
+let pendingGpuTip = false;
 // Player shell. `/` is the product: title card, then the full-bleed game; engineer tools stay hidden.
 // ?dev=1 (or Ctrl+Shift+` at any time) shows the footer, F7 chapter jump, F10 diag and the log.
 // Agents (webdriver, ?env=, ?dev=1) never wait on the card: it shows loading and leaves at First Present.
@@ -320,7 +322,7 @@ function parseResParam(v) {
 // city warmer waits for 5 s without a demand read instead of 0.4 s, so it stays out of a traversal.
 const PRESETS = {
   quality: { res: '1080p', aa: 'smaa', af: '16', env: {} },
-  perf: { res: '720p', aa: '0', af: '4', fps: '30', env: { RN_FILECACHE_MB: '48', RN_APEX_DEFAULT: '0', RN_PHYSX_GPU: '0' } },
+  perf: { res: '720p', aa: '0', af: '4', fps: '30', env: { RN_FILECACHE_MB: '24', RN_DROP_MIP0: '1', RN_APEX_DEFAULT: '0', RN_PHYSX_GPU: '0' } },
 };
 let presetName = qs.get('preset') === 'perf' ? 'perf' : 'quality', preset = PRESETS[presetName];
 const knob = k => qs.get(k) ?? preset[k];
@@ -568,7 +570,7 @@ function explain(reason) {
   const need = /REQ (\w+): (.*)/.exec(r);
   if (need) return [need[1], 'This device can’t run Mafia II yet', need[2]];
   if (/WebAssembly\.Memory|could not allocate memory/i.test(r))
-    return ['MEMORY', 'Not enough memory', 'Mafia II needs one block of 2.4 GB in a single tab. Use a 64-bit browser on a computer with 8 GB or more, and close other tabs.'];
+    return ['MEMORY', 'Not enough memory', 'Mafia II needs one block of 1.9 GB in a single tab. Use a 64-bit browser on a computer with 8 GB or more, and close other tabs.'];
   if (/device lost/i.test(r))
     return ['GPU', 'The graphics card stopped responding', 'Restart the game. If it happens again, update your graphics driver.'];
   if (/WebGPU|navigator\.gpu|requestAdapter|GPUAdapter/i.test(r))
@@ -766,9 +768,25 @@ async function requirements() {
   if (!isSecureContext) no('HTTPS', 'This address is not secure, so the browser hides the graphics and memory the game needs. Open the https:// address, or localhost.');
   // What the visitor can do about graphics depends on the machine: say that, not a list of every browser.
   const ua = navigator.userAgent, ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1), edge = /Edg\//.test(ua);
-  const IOS = 'Mafia II needs WebGPU in Chrome or Edge on a computer. iPhone and iPad are not supported yet.';
-  if (!navigator.gpu) no('WEBGPU', ios ? IOS : 'This browser has no WebGPU. Use a current Chrome or Edge, Safari 26 or later, or Firefox 141 or later on Windows.');
-  if (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined') no('THREADS', 'Shared memory is off: the server must send the COOP and COEP headers (tools/share.sh and tools/serve_demo.py do).');
+  const win = /Windows/.test(ua), firefox = /Firefox\//.test(ua), safari = isWebKit && /Macintosh/.test(ua);
+  const inApp = /FBAN|FBAV|Instagram|Line\/|MicroMessenger|Twitter|LinkedInApp|Musical_ly|BytedanceWebview|;\s*wv\)/i.test(ua);
+  const INAPP_MSG = 'Open this link in Chrome, Edge, or Safari — in-app browsers block the graphics and memory Mafia II needs.';
+  // A 32-bit browser has no ~2 GB contiguous block to give. Chrome's user agent says Win64 even then; only the client hints tell.
+  const bits = await navigator.userAgentData?.getHighEntropyValues?.(['bitness', 'wow64']).catch(() => null);
+  if (win && (bits?.wow64 || bits?.bitness === '32' || /WOW64/.test(ua)))
+    no('BITS', `This is a 32-bit browser, and the game needs nearly 2 GB of memory in one tab. Install the 64-bit version of ${firefox ? 'Firefox' : edge ? 'Edge' : 'Chrome'} and open this page there.`);
+  const IOS = 'WebGPU is unavailable in this browser. Update to iOS/iPadOS 26 (Safari 26) and turn off Lockdown Mode for this site, or open on a desktop computer.';
+  if (!navigator.gpu) no('WEBGPU', inApp ? INAPP_MSG
+    : ios ? IOS
+    : firefox ? `This Firefox has no WebGPU${win ? '. Update it to version 141 or later, or open' : ' on this computer. Open'} this page in Chrome or Edge.`
+    : safari ? 'This Safari has no WebGPU. Update to Safari 26 or later, and if Lockdown Mode is on, turn it off for this site (Safari > Settings > Websites). Chrome also works.'
+    : 'This browser has no WebGPU. Use a current Chrome or Edge, Safari 26 or later, or Firefox 141 or later on Windows.');
+  if (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined')
+    no('THREADS', inApp ? INAPP_MSG
+      : (location.hostname === 'localhost' || location.hostname === '127.0.0.1' || isDev())
+        ? 'Shared memory is off: the server must send the COOP and COEP headers (tools/share.sh and tools/serve_demo.py do).'
+        : 'Shared memory is off in this browser. Open this link directly in Chrome, Edge, Firefox, or Safari (not inside an app or embedded frame).');
+  if (typeof WebAssembly === 'undefined') no('WASM', 'WebAssembly is turned off in this browser. Lockdown Mode and strict security settings do that: allow this site, then reload.');
   // (func (result v128) i32.const 0, i8x16.splat)
   if (!WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 8, 1, 6, 0, 65, 0, 253, 15, 11])))
     no('SIMD', 'This browser cannot run WebAssembly SIMD. Update it.');
@@ -778,13 +796,22 @@ async function requirements() {
     await ask({ powerPreference: 'high-performance' }) || await ask() || await ask({ featureLevel: 'compatibility' });
   // A compatibility-mode adapter (or ?gpucompat=1, which tests that path on any GPU): the shaders do the sRGB conversions.
   compatGpu = qs.get('gpucompat') === '1' || (!!adapter && 'maxStorageBuffersInVertexStage' in adapter.limits && !adapter.features.has('core-features-and-limits'));
-  if (!adapter) no('GPU', ios ? IOS
-    : /Windows/.test(ua) && /Chrome\//.test(ua) ? `Graphics acceleration is off or the graphics driver is blocked. Turn on “Use graphics acceleration when available” in ${edge ? 'edge' : 'chrome'}://settings/system, restart the browser, and update the graphics driver if it still fails.`
+  if (!adapter) no('GPU', inApp ? INAPP_MSG
+    : ios ? IOS
+    : /Windows/.test(ua) && /Chrome\//.test(ua) ? `Graphics acceleration is off or the graphics driver is blocked. Turn on “Use graphics acceleration when available” in ${edge ? 'edge' : 'chrome'}://settings/system, quit all browser windows completely and reopen, avoid Remote Desktop/VMs, and update the graphics driver if it still fails.`
+    : safari ? 'Safari found no graphics card it can use. A virtual machine has none: open this page on the Mac itself, or try Chrome.'
+    : firefox ? 'Firefox found no graphics card it can use for WebGPU. Update the graphics driver, or open this page in Chrome or Edge.'
     : 'WebGPU found no graphics adapter. Turn on hardware acceleration in the browser and update the graphics driver.');
   return adapter;
 }
 // First launch on a machine, nothing chosen in the URL: time a fixed 1080p shader load and take 720p only if the GPU
 // clearly cannot hold the original look. The game's Options menu owns the resolution from then on.
+function isIntegratedNonAppleGpu(textOrAdapter) {
+  const text = typeof textOrAdapter === 'string' ? textOrAdapter
+    : [textOrAdapter?.info?.vendor, textOrAdapter?.info?.architecture, textOrAdapter?.info?.device, textOrAdapter?.info?.description].filter(Boolean).join(' ').toLowerCase();
+  if (!text || /\barc\b|apple/.test(text)) return false;
+  return /(intel|qualcomm|adreno|mali|powervr|imagination|uhd graphics|iris|hd graphics|radeon(\(tm\))?\s+graphics|radeon\s+(vega|610m|680m|740m|760m|780m|880m|890m))/.test(text);
+}
 async function autoPreset(adapter) {
   const info = adapter?.info || {};
   const text = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ').toLowerCase();
@@ -802,9 +829,9 @@ async function autoPreset(adapter) {
     return ['perf', 'compatibility-mode adapter'];
   if (typeof mem === 'number' && mem < 8) return ['perf', `${mem} GB of memory`];
   if (cores && cores <= 4) return ['perf', `${cores} CPU threads`];
-  // Integrated GPUs (Intel/Qualcomm/ARM, not Apple silicon) are the safe 720p class: shared-memory bandwidth and their
-  // slower shader compilers make 1080p stutter. Intel Arc is discrete and is measured like NVIDIA/AMD dGPUs.
-  if (!/\barc\b/.test(text) && /(intel|qualcomm|adreno|mali|powervr|imagination|uhd graphics|iris|hd graphics)/.test(text))
+  // Integrated GPUs (Intel/AMD/Qualcomm/ARM, not Apple silicon or Intel Arc) are the safe 720p class: shared-memory bandwidth
+  // and their slower shader compilers make 1080p stutter. Intel Arc is discrete and is measured like NVIDIA/AMD dGPUs.
+  if (isIntegratedNonAppleGpu(text))
     return ['perf', 'integrated GPU'];
   const sig = ['v3', info.vendor || '', info.architecture || '', info.device || '', info.description || '', cores, mem || 0].join('|');
   const kept = (() => { try { return localStorage.getItem('rn-auto-preset'); } catch { return null; } })();
@@ -982,7 +1009,16 @@ async function boot() {
       const [pick, why] = await autoPreset(adapter).catch(e => ['quality', 'measure failed: ' + e.message]);
       presetName = pick; preset = PRESETS[pick]; resDims = parseResParam(knob('res'));
       log(`auto preset ${pick} (${why})`);
+      // Chrome on Windows takes the GPU Windows assigns it, whatever powerPreference asks: on a laptop with two, the slow one.
+      // Defer the toast until First Present so it does not vanish behind the loading screen.
+      try {
+        if (why === 'integrated GPU' && /Windows/.test(navigator.userAgent) && !agentMode && !localStorage.getItem('rn-gpu-tip')) {
+          pendingGpuTip = true;
+        }
+      } catch {}
     }
+    // Disable Draw-Table / RenderBundle on perf & non-Apple iGPUs (-78 MB GPU process, -8.5% GPU util); keep lockstep with gpuOpts.bundle.
+    if (!forceBundle && (presetName === 'perf' || isIntegratedNonAppleGpu(adapter))) noBundle = true;
     const snapR = await snapP;
     if (!snapR.ok) throw snapR.e;
     const snap = snapR.v;
@@ -1162,6 +1198,13 @@ async function boot() {
     presented = true;
     window.rnRum?.mark('first');
     document.documentElement.classList.remove('booting');
+    if (pendingGpuTip) {
+      pendingGpuTip = false;
+      try {
+        localStorage.setItem('rn-gpu-tip', '1');
+        window.rnShell.toast('Two graphics cards in this laptop? Windows Settings > System > Display > Graphics: set this browser to High performance, then restart it.', 12000);
+      } catch {}
+    }
     // The game now draws its own boot screen (first clean gated frame, after any pipeline burst). A player who has not
     // clicked yet sees it as is; the card stays, clear, to take the first click or key (the gesture the browser needs
     // for sound and the mouse).
@@ -1225,22 +1268,26 @@ async function boot() {
       color: '#d0d6df', font: '11px/1.45 var(--mono)', boxShadow: '0 10px 30px rgba(0,0,0,.7)',
     });
     const sts = inputCtl.getPadStatus().filter(s => s.connected);
-    const padLine = sts.length ? sts.map(s => `Slot ${s.slot + 1}: ${s.id.slice(0, 32)}`).join('<br>') : 'No W3C pad active — press a button or pair HID';
+    const hasHid = typeof navigator !== 'undefined' && Boolean(navigator.hid);
+    const padLine = sts.length ? sts.map(s => `Slot ${s.slot + 1}: ${s.id.slice(0, 32)}`).join('<br>') : 'No controller active — press any button on your controller to wake it.';
     const gyroChecked = inputCtl.hidMgr?.cfg?.gyroAim ? 'checked' : '';
     menu.innerHTML = `
       <div style="font-weight:700;color:#f0e9df;margin-bottom:6px;text-transform:uppercase;letter-spacing:.06em">Controller</div>
       <div style="color:#8b949e;margin-bottom:8px">${padLine}</div>
       <div style="display:flex;flex-direction:column;gap:6px">
         <button id="rnPadRemapBtn" type="button" style="text-align:left;padding:5px 8px;background:#111318;border:1px solid #2a2d35;color:#ece3d0;cursor:pointer">Remap Buttons (F4)</button>
-        <button id="rnPadHidBtn" type="button" style="text-align:left;padding:5px 8px;background:#111318;border:1px solid #2a2d35;color:#ece3d0;cursor:pointer">Pair USB/BT Pad (WebHID)</button>
+        ${hasHid ? `<button id="rnPadHidBtn" type="button" style="text-align:left;padding:5px 8px;background:#111318;border:1px solid #2a2d35;color:#ece3d0;cursor:pointer">Pair USB/BT Pad (WebHID)</button>
         <label style="display:flex;align-items:center;gap:6px;cursor:pointer;color:#c9d1d9">
           <input id="rnPadGyroChk" type="checkbox" ${gyroChecked}> Gyro Aim while aiming (LT)
-        </label>
-      </div>`;
+        </label>` : ''}
+      </div>
+      <div style="color:#6e7681;margin-top:8px;font-size:10px">Windows: close Steam / Steam Input if it captures your controller.</div>`;
     document.body.appendChild(menu);
     menu.querySelector('#rnPadRemapBtn').onclick = () => { menu.remove(); inputCtl.openRemap(); };
-    menu.querySelector('#rnPadHidBtn').onclick = () => { menu.remove(); inputCtl.requestHid(); };
-    menu.querySelector('#rnPadGyroChk').onchange = e => {
+    const hidBtn = menu.querySelector('#rnPadHidBtn');
+    if (hidBtn) hidBtn.onclick = () => { menu.remove(); inputCtl.requestHid(); };
+    const gyroChk = menu.querySelector('#rnPadGyroChk');
+    if (gyroChk) gyroChk.onchange = e => {
       if (inputCtl.hidMgr) inputCtl.hidMgr.cfg.gyroAim = e.target.checked;
     };
     const onDocDown = ev => {
