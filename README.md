@@ -31,7 +31,7 @@ Frames from screen recordings of the game in Chrome, cropped below the address b
 ```text
 10 PE binaries (your own copy of Mafia II, GOG release)
   -> tools/recomp/x2w_rs (Rust)       x86 / x87 / SSE -> WebAssembly functions, one per original function
-  -> census/fn/gog/*_functions.tsv    the function tables the lifter works from (130,089 functions in the 10 images)
+  -> census/fn/gog/*_functions.tsv    the function tables the lifter works from (130,476 functions in the 10 images)
   -> host/*.c                         Win32, D3D9, DirectSound, XInput, files, threads, snapshots
   -> Emscripten (-pthread)            mafia2.wasm, 112 MB (12.8 MB as Brotli)
   -> web/*.js                         WebGPU worker, audio, OPFS saves, input, boot
@@ -42,19 +42,19 @@ Frames from screen recordings of the game in Chrome, cropped below the address b
 
 | PE image | Base | Functions |
 |---|---|---:|
-| `mafia2.exe` | `0x00400000` | 108,079 |
-| `PhysXCore.dll` | `0x10000000` | 9,098 |
+| `mafia2.exe` | `0x00400000` | 108,379 |
+| `PhysXCore.dll` | `0x10000000` | 9,170 |
 | `APEX_Destructible.dll` | `0x10800000` | 2,493 |
 | `APEX_Emitter.dll` | `0x10900000` | 2,193 |
 | `APEX_IOFX.dll` | `0x10a00000` | 2,183 |
 | `APEX_Clothing.dll` | `0x10700000` | 1,816 |
-| `APEX_release.dll` | `0x10600000` | 1,634 |
+| `APEX_release.dll` | `0x10600000` | 1,646 |
 | `APEX_Particles.dll` | `0x10b00000` | 1,196 |
 | `NxCooking.dll` | `0x10500000` | 1,123 |
-| `PhysXLoader.dll` | `0x10400000` | 274 |
-| **Total** | | **130,089** |
+| `PhysXLoader.dll` | `0x10400000` | 277 |
+| **Total** | | **130,476** |
 
-Counts come from `census/fn/gog/*.json`.
+Counts come from `census/fn/gog/*_functions.tsv` plus the runtime `*_late.tsv` tables.
 
 </details>
 
