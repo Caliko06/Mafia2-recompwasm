@@ -1,30 +1,53 @@
-# Mafia II in the browser
+<div align="center">
 
-Static x86-32 / x87 / SSE to WebAssembly recompiler and browser runtime for **Mafia II (PC, 2010)**. Live build: **[mafia2.cc](https://mafia2.cc)** (Chrome and Edge on a desktop with WebGPU). What changed: [Releases](https://github.com/Caliko06/Mafia2-recompwasm/releases).
+# Mafia II in the Browser
 
-The game's 10 original PE binaries (`mafia2.exe`, six APEX modules, `PhysXCore.dll`, `PhysXLoader.dll`, `NxCooking.dll`) are loaded into one flat 32-bit guest address space and lifted function by function to WebAssembly by `tools/recomp/x2w_rs`. There is no CPU emulator and no interpreter: the page runs the original program's own code, against a C reimplementation of the Windows, Direct3D 9, DirectSound and XInput surface it calls.
+**Static x86-32 / x87 / SSE to WebAssembly recompiler and WebGPU runtime for Mafia II (PC, 2010).**
 
-![Mafia II in a Chrome tab at mafia2.cc: a warehouse yard on fire, with the page's status bar reading 60.1 fps at 1920x1080](docs/img/browser-warehouse-fire.webp)
+[![Play live at mafia2.cc](https://img.shields.io/badge/Play_live-mafia2.cc-c9a227?style=flat-square&logo=googlechrome&logoColor=white)](https://mafia2.cc)
+[![Latest release](https://img.shields.io/github/v/release/Caliko06/Mafia2-recompwasm?style=flat-square&color=2b2d30)](https://github.com/Caliko06/Mafia2-recompwasm/releases)
+[![Lifted functions](https://img.shields.io/badge/lifted_functions-130%2C476-4c6ef5?style=flat-square)](#how-the-pipeline-fits-together)
+[![License: MIT](https://img.shields.io/badge/license-MIT-34a853?style=flat-square)](LICENSE)
 
-*The live site in a Chrome tab. The bar at the bottom is the page's own: 60.1 fps at 1920x1080 on Apple silicon.*
+[Play Live](https://mafia2.cc) · [Screenshots](#screenshots) · [How It Works](#how-the-pipeline-fits-together) · [Build It Yourself](#build-it-yourself) · [Compatibility](#what-works-and-what-does-not) · [FAQ](#faq) · [Releases](https://github.com/Caliko06/Mafia2-recompwasm/releases)
 
-| Daytime traffic in Empire Bay (local build) | Empire Bay in the snow (local build) |
+</div>
+
+---
+
+Run **Mafia II (PC, 2010)** natively in your browser with **WebAssembly** and **WebGPU** — no CPU emulator, no interpreter, and no cloud streaming. The game's 10 original PE binaries (`mafia2.exe`, six APEX modules, `PhysXCore.dll`, `PhysXLoader.dll`, and `NxCooking.dll`) are loaded into one flat 32-bit guest address space and statically lifted function by function to WebAssembly by `tools/recomp/x2w_rs`, running against a C reimplementation of the Windows (Win32), Direct3D 9, DirectSound, and XInput APIs.
+
+![Mafia II running in a Chrome tab at mafia2.cc: a warehouse yard on fire, with the page's status bar reading 60.1 fps at 1920x1080](docs/img/browser-warehouse-fire.webp)
+
+*The live site ([mafia2.cc](https://mafia2.cc)) in a Chrome tab. The bar at the bottom is the page's own: 60.1 fps at 1920×1080 on Apple silicon.*
+
+## Highlights
+
+- **Static recompilation, not emulation:** 130,476 functions across 10 x86-32 PE images lifted to WebAssembly with Emscripten pthreads and verified by `x87gate.py`.
+- **Direct3D 9 to WebGPU:** D3D9 draw calls recorded into packets, decoded on a dedicated worker, translated to WGSL shaders, and warmed from a pipeline seed.
+- **Original PhysX & APEX:** PhysX 2.8.3 and six APEX modules run as lifted code, with WebGPU worker support for cloth and particles.
+- **On-demand archive streaming:** Game data is read with HTTP Range requests through a block cache — nothing is downloaded up front.
+- **Save anywhere (OPFS):** Quick Save, Quick Load, and Quick Resume snapshot guest memory and host threads to the Origin Private File System.
+
+## Screenshots
+
+| Daytime traffic in Empire Bay (local build) | Empire Bay in the snow at night (local build) |
 |---|---|
-| ![Driving a turquoise sedan past a yellow taxi and a delivery truck](docs/img/drive-day-traffic.webp) | ![Night traffic in the snow](docs/img/drive-snow-night.webp) |
+| ![Mafia II in WebAssembly: driving a turquoise sedan past a yellow taxi and a delivery truck in Empire Bay](docs/img/drive-day-traffic.webp) | ![Mafia II in WebAssembly: night traffic in the snow in Empire Bay](docs/img/drive-snow-night.webp) |
 
 ### Combat
 
-Frames from screen recordings of the game in Chrome, cropped below the address bar.
+Frames from screen recordings of Mafia II running in Chrome, cropped below the address bar.
 
-![Joe and Vito open fire in a doorway, with the page's live log under the game](docs/img/combat-doorway-log.webp)
+![Mafia II WebGPU port: Joe and Vito open fire in a doorway, with the page's live diagnostic log under the game](docs/img/combat-doorway-log.webp)
 
-*The page's log panel is open under the game.*
+*The page's live log panel is open under the game.*
 
 | | | |
 |---|---|---|
-| ![Shotgun blast on the red stairs](docs/img/combat-stairs-shotgun.webp) | ![Vito runs past a burning police car in Chinatown](docs/img/combat-chinatown-wreck.webp) | ![Shootout with the police, the siren lighting a storefront red](docs/img/combat-police-shootout.webp) |
+| ![Mafia II combat: shotgun blast on the red stairs](docs/img/combat-stairs-shotgun.webp) | ![Mafia II combat: Vito runs past a burning police car in Chinatown](docs/img/combat-chinatown-wreck.webp) | ![Mafia II combat: shootout with the police, siren lighting a storefront red](docs/img/combat-police-shootout.webp) |
 
-![Vito in a burning office in Chinatown, running in a browser tab](docs/img/vito-office.webp)
+![Mafia II in a browser tab: Vito in a burning office in Chinatown](docs/img/vito-office.webp)
 
 ## How the pipeline fits together
 
@@ -129,6 +152,32 @@ Paths outside the repository (the game folder, where builds go) come from the en
 | `tools/setup.sh`, `tools/m2env.py` | first-time setup and the one place paths come from |
 | `tools/sota/` | invariant checks of the source |
 | `tools/public/` | fail-closed check for personal data and secrets |
+
+## FAQ
+
+<details>
+<summary><strong>Is this an emulator or cloud streaming?</strong></summary>
+
+No. The original x86-32 game binaries are statically recompiled ahead of time to WebAssembly (`mafia2.wasm`). Everything executes locally inside your browser tab using WebAssembly and WebGPU.
+</details>
+
+<details>
+<summary><strong>Are game assets or binaries included in this repository?</strong></summary>
+
+No. This repository contains only the static recompiler, C runtime, browser front-end, function tables, and build tooling. To build locally you must supply your own legal copy of Mafia II (PC, GOG release).
+</details>
+
+<details>
+<summary><strong>Which browsers are supported?</strong></summary>
+
+Desktop Chrome and Edge with WebGPU enabled are the supported targets. Firefox and Safari are only lightly tested, and mobile browsers (iOS / Android) are experimental with no touch controls yet.
+</details>
+
+<details>
+<summary><strong>Why does the page need COOP/COEP headers and 1.9 GB of memory?</strong></summary>
+
+Emscripten pthreads require `SharedArrayBuffer`, which browsers only enable under cross-origin isolation (`Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp`). The lifted 32-bit guest address space runs inside a single contiguous WebAssembly memory block.
+</details>
 
 ## License and credits
 
