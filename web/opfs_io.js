@@ -6,20 +6,23 @@
 // Layout: "RNPK", u32 LE n, n bytes of JSON {sizes: {path: size}, files: {path: [off, len, pos, ...]} (sorted by off),
 // whole: {url: [pos, len]}}, then the data that pos counts from.
 // Whatever it cannot answer (range not packed, no OPFS, another tab holds the pack, broken download) is fetched as before.
-async function openBootPack(url) {
+// go: the download starts when it settles. ended: settles when the download is over, whole or not. name: its files in OPFS.
+// A pack that waits (a street pack: /street.free.pack) has its index beside it (/street.free.json), read at once: a request for a file it
+// does not hold must not wait for its turn, and one for a file it does hold must not download it a second time. No index: no pack.
+async function openBootPack(url, go = null, name = 'rn-boot') {
   const stats = { state: 'off', hits: 0, hitBytes: 0, misses: 0, missed: [] };
   let handle, meta;
   try {
     const dir = await navigator.storage.getDirectory();
     const open = async name => (await dir.getFileHandle(name, { create: true })).createSyncAccessHandle();
-    handle = await open('rn-boot.pack');
-    meta = await open('rn-boot.meta');
+    handle = await open(name + '.pack');
+    meta = await open(name + '.meta');
   } catch (e) {
     try { handle?.close(); } catch {}
     try { meta?.close(); } catch {}
     console.warn('boot pack off: ' + e.message);
     stats.state = 'off: ' + e.message;
-    return { stats, find: async () => null };
+    return { stats, ended: Promise.resolve(), find: async () => null };
   }
   let sabReadOk = true, scratch = null;
   function readAt(dst, at) {
@@ -45,8 +48,9 @@ async function openBootPack(url) {
     for (const w of waiting) if (ended || have >= w.need) { waiting.delete(w); w.resolve(); }
   };
   const arrived = need => new Promise(resolve => { waiting.add({ need, resolve }); advance(); });
+  let parsed = false;
   const parse = () => {
-    if (index || have < 8) return;
+    if (parsed || have < 8) return;
     const head = new Uint8Array(8);
     handle.read(head, { at: 0 });
     const n = new DataView(head.buffer).getUint32(4, true);
@@ -56,11 +60,20 @@ async function openBootPack(url) {
     handle.read(json, { at: 8 });
     index = JSON.parse(new TextDecoder().decode(json));
     base = 8 + n;
+    parsed = true;
     haveIndex();
   };
 
   // rn-boot.meta is written only after a whole download, so a cut one is fetched again.
+  const early = name === 'rn-boot' ? null : fetch(url.replace(/\.pack$/, '.json')).then(async r => {
+    if (!r.ok) throw Error('no index, HTTP ' + r.status);
+    const b = await r.arrayBuffer();
+    index = JSON.parse(new TextDecoder().decode(b)); base = 8 + b.byteLength;
+    haveIndex();
+  });
+  early?.catch(() => haveIndex());                // no index: every request goes on without this pack
   const load = async () => {
+    await early;
     let saved = null;
     try {
       const b = new Uint8Array(meta.getSize());
@@ -101,10 +114,11 @@ async function openBootPack(url) {
     meta.write(new TextEncoder().encode(JSON.stringify({ url, etag: r.headers.get('ETag'), modified: r.headers.get('Last-Modified'), size: have })), { at: 0 });
     meta.flush();
   };
-  load().catch(e => {
+  const over = Promise.resolve(go).then(load).catch(e => {
     console.warn('boot pack: ' + e.message);
     stats.state = 'failed: ' + e.message;
-    if (!index) {
+    if (!parsed) {
+      index = null;
       try { handle?.close(); } catch {}
       try { meta?.close(); } catch {}
       handle = meta = null;
@@ -129,6 +143,7 @@ async function openBootPack(url) {
 
   return {
     stats,
+    ended: over,
     // Gives the pack's room on disk back (a save hit the quota): everything is fetched from now on, and the next boot downloads it again.
     drop() {
       index = null; ended = true; advance();
@@ -177,12 +192,24 @@ async function openBootPack(url) {
   };
 }
 
+// Several packs as one: the first that has the bytes answers. A file named by no pack is fetched as before.
+function joinPacks(packs) {
+  return {
+    get stats() { return packs.length === 1 ? packs[0].stats : { ...packs[0].stats, street: packs[1].stats }; },
+    drop() { for (const p of packs) p.drop?.(); },
+    async find(url, range) {
+      for (const p of packs) { const got = await p.find(url, range); if (got) return got; }
+      return null;
+    },
+  };
+}
+
 // Persistent browser save-game & profile storage (Chrome + Safari/WebKit).
 // Primary: OPFS subdirectory "rn-saves/" driven by a Dedicated Worker using createSyncAccessHandle() (supported in
 // both Desktop Chrome and Desktop Safari/WebKit without main-thread createWritable(), zero conflict with rn-boot.pack).
 // Fallback: IndexedDB ("rn-mafia2-saves") when OPFS is unavailable (e.g. Safari Private Browsing).
 const SAVE_WORKER_SRC = `'use strict';
-let rootDir = null, manifest = null;
+let rootDir = null, manifest = null, sub = '';
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 async function readSyncFile(fh) {
@@ -190,7 +217,7 @@ async function readSyncFile(fh) {
   try {
     const n = h.getSize();
     const buf = new Uint8Array(n);
-    if (n > 0) h.read(buf, { at: 0 });
+    if (n > 0 && h.read(buf, { at: 0 }) !== n) throw Error('OPFS short read');
     return buf;
   } finally {
     h.close();
@@ -239,19 +266,24 @@ function ensureParents(rel) {
   }
 }
 
-async function init(subDir) {
+// The index is read again before every operation (under the lock below): a second tab of the game writes to the same folder, and an
+// index kept from the start would erase that tab's saves. Only an index that is not there starts a new one. One that cannot be
+// parsed is kept as manifest.bad.json, and the new one numbers its files after every file already there, so none is written over.
+async function init() {
   const opfs = await navigator.storage.getDirectory();
-  rootDir = await opfs.getDirectoryHandle(subDir || 'rn-saves', { create: true });
+  rootDir = await opfs.getDirectoryHandle(sub, { create: true });
+  let raw = null;
+  try { raw = await readSyncFile(await rootDir.getFileHandle('manifest.json', { create: false })); }
+  catch (e) { if (e.name !== 'NotFoundError') throw e; }
   try {
-    const mh = await rootDir.getFileHandle('manifest.json', { create: false });
-    const raw = dec.decode(await readSyncFile(mh));
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && parsed.files && parsed.dirs) manifest = parsed;
+    const parsed = raw && JSON.parse(dec.decode(raw));
+    if (parsed && parsed.files && parsed.dirs && parsed.nextId >= 1) { manifest = parsed; return; }
   } catch {}
-  if (!manifest) {
-    manifest = { version: 1, nextId: 1, dirs: {}, files: {} };
-    await flushManifest();
-  }
+  if (raw && raw.byteLength) await writeSyncFile('manifest.bad.json', raw);
+  let nextId = 1;
+  for await (const name of rootDir.keys()) { const m = /^f_([0-9]+)[.]bin$/.exec(name); if (m) nextId = Math.max(nextId, +m[1] + 1); }
+  manifest = { version: 1, nextId, dirs: {}, files: {} };
+  await flushManifest();
 }
 
 async function loadAll() {
@@ -259,13 +291,17 @@ async function loadAll() {
   const files = [];
   const transfers = [];
   for (const [low, ent] of Object.entries(manifest.files)) {
-    try {
+    // A file that is busy for a moment is not a file that is gone: it is asked for again, and its line in the index stays.
+    for (let left = 5; left; left--) try {
       const fh = await rootDir.getFileHandle('f_' + ent.key + '.bin', { create: false });
       const bytes = await readSyncFile(fh);
       files.push({ rel: ent.rel, bytes });
       transfers.push(bytes.buffer);
-    } catch {
-      delete manifest.files[low];
+      break;
+    } catch (e) {
+      if (e.name === 'NotFoundError') break;
+      if (left === 1) throw e;
+      await new Promise(r => setTimeout(r, 100));
     }
   }
   return { payload: { dirs, files }, transfers };
@@ -308,13 +344,25 @@ async function applyOp(method, rel, isDir, body) {
   await flushManifest();
 }
 
+// The room kept for the game's own saves (RESERVE below): a file of real bytes, shared by all releases like the saves are.
+async function reserve(bytes) {
+  const opfs = await navigator.storage.getDirectory();
+  if (!bytes) return opfs.removeEntry('rn-reserve').catch(() => {});
+  const fh = await opfs.getFileHandle('rn-reserve', { create: true });
+  if ((await fh.getFile()).size >= bytes) return;
+  try { await putBytes(fh, new Uint8Array(bytes)); }
+  catch (e) { await opfs.removeEntry('rn-reserve').catch(() => {}); throw e; }
+}
+
 let chain = Promise.resolve();
 self.onmessage = e => {
   const msg = e.data;
   chain = chain.then(async () => {
     try {
+      if (msg.op === 'init') sub = msg.subDir || 'rn-saves';
+      const run = async () => {
+      await init();
       if (msg.op === 'init') {
-        await init(msg.subDir);
         postMessage({ id: msg.id, ok: true });
       } else if (msg.op === 'load') {
         const { payload, transfers } = await loadAll();
@@ -322,7 +370,12 @@ self.onmessage = e => {
       } else if (msg.op === 'apply') {
         await applyOp(msg.method, msg.rel, msg.dir, msg.body);
         postMessage({ id: msg.id, ok: true });
+      } else if (msg.op === 'reserve') {
+        await reserve(msg.bytes);
+        postMessage({ id: msg.id, ok: true });
       }
+      };
+      await (navigator.locks ? navigator.locks.request('rn-opfs:' + sub, run) : run());
     } catch (err) {
       postMessage({ id: msg.id, ok: false, name: err?.name, error: err?.message || String(err) });
     }
@@ -367,7 +420,7 @@ function openIdbSaveBackend(dbName = 'rn-mafia2-saves') {
           if (!clean) return Promise.resolve();
           const low = clean.toLowerCase();
           const copy = body ? new Uint8Array(body) : new Uint8Array(0);
-          chain = chain.then(() => txRun('readwrite', st => {
+          chain = chain.catch(() => {}).then(() => txRun('readwrite', st => {   // one failed write must not fail every later one
             if (method === 'DELETE') {
               st.delete(low);
               return;
@@ -392,10 +445,10 @@ async function openOpfsSaveBackend(subDir = 'rn-saves') {
   if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL === 'undefined')
     throw Error('no Worker/Blob');
   const blobUrl = URL.createObjectURL(new Blob([SAVE_WORKER_SRC], { type: 'text/javascript' }));
-  // Use the native Worker constructor if boot.js wrapped window.Worker, or suppress handled error propagation.
-  const worker = new Worker(blobUrl);
+  // boot.js installs its error listener in the constructor, before our listener can cancel the event.
+  const worker = new Worker(blobUrl, { helper: true });
   URL.revokeObjectURL(blobUrl);
-  let nextId = 1;
+  let nextId = 1, lost = null;
   const pending = new Map();
   worker.onmessage = e => {
     const { id, ok, result, name, error } = e.data || {};
@@ -407,10 +460,12 @@ async function openOpfsSaveBackend(subDir = 'rn-saves') {
   };
   worker.addEventListener('error', e => {
     e.preventDefault();
-    for (const p of pending.values()) p.reject(Error(e.message || 'OPFS worker error'));
+    lost = Error(e.message || 'OPFS worker error');
+    worker.terminate();
+    for (const p of pending.values()) p.reject(lost);
     pending.clear();
   });
-  const call = (msg, transfers) => new Promise((resolve, reject) => {
+  const call = (msg, transfers) => lost ? Promise.reject(lost) : new Promise((resolve, reject) => {
     const id = nextId++;
     pending.set(id, { resolve, reject });
     worker.postMessage({ ...msg, id }, transfers || []);
@@ -424,7 +479,9 @@ async function openOpfsSaveBackend(subDir = 'rn-saves') {
   let chain = Promise.resolve();
   return {
     backend: 'opfs',
+    get lost() { return lost; },
     loadAll() { return call({ op: 'load' }); },
+    reserve(bytes) { return call({ op: 'reserve', bytes }); },
     apply(method, rel, isDir, body) {
       const copy = body ? new Uint8Array(body) : null;
       const run = () => call(
@@ -451,11 +508,34 @@ const askIo = (ask, done) => new Promise(resolve => {
 const ROOM = [
   ['the warmed city copy', () => askIo('free-warm', 'warm-freed')],
   ['the boot pack', () => askIo('free-pack', 'pack-freed')],
-  ['Quick Resume and the rewinds', async () => {
-    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('snap');
-    for (const s of ['rewind0', 'rewind1', 'rewind2', 'resume']) for (const x of ['.rnsnap', '.key', '.meta.json', '.jpg']) await dir.removeEntry(s + x).catch(() => {});
+  ['the crash-recovery log', async () => {
+    globalThis.rnEpoch?.stop?.('disk quota full');
+    await new Promise(r => setTimeout(r, 80));
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(rnOwnName('snap'));
+    for (const f of ['epoch.pages', 'epoch.meta']) await dir.removeEntry(f).catch(() => {});
+  }],
+  ['Quick Resume', async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(rnOwnName('snap'));
+    for (const x of ['.rnsnap', '.key', '.meta.json', '.jpg']) await dir.removeEntry('resume' + x).catch(() => {});
+  }],
+  ['Auto-Rewind snapshots', async () => {
+    const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle(rnOwnName('snap'));
+    for (const s of ['rewind0', 'rewind1', 'rewind2']) for (const x of ['.rnsnap', '.key', '.meta.json', '.jpg']) await dir.removeEntry(s + x).catch(() => {});
   }],
 ];
+// The last step gives back room that was set aside while there was some, so a story save (about 13 KB) never depends on what another
+// release's log holds: that log is not ours to delete. A release off the root that cannot set it aside does not take the player, unless he
+// already has something of his in it (a slot, a moment to go back to): then it has files of its own to give way, and he would lose them.
+const RESERVE = 4 << 20;
+const holdsPlayer = async () => {
+  try { for await (const k of (await (await navigator.storage.getDirectory()).getDirectoryHandle(rnOwnName('snap'))).keys()) if (/\.rnsnap$|^epoch\.meta$/.test(k)) return true; } catch {}
+  return false;
+};
+const dropReserve = async () => {
+  const dir = await navigator.storage.getDirectory();
+  await dir.removeEntry('rn-reserve');
+};
+ROOM.push(['the room kept for saves', dropReserve]);
 // Step `step` of the first `steps` of ROOM; false when there is no such step. The caller tries its write again after each one.
 async function freeRoom(step, steps, say) {
   if (step >= steps) return false;
@@ -478,18 +558,48 @@ async function openSaveStore(log, opts = {}) {
   let store = null;
   if (!opts.forceIdb) {
     try { store = await openOpfsSaveBackend(opts.subDir || 'rn-saves'); }
-    catch (e) { say(`saves: OPFS unavailable (${e.message}), trying IndexedDB`); }
+    catch (e) {
+      if (isQuotaError(e) && globalThis.rnToRoot?.()) return new Promise(() => {});
+      say(`saves: OPFS unavailable (${e.message}), trying IndexedDB`);
+    }
+  }
+  if (store?.reserve) try { await store.reserve(RESERVE); }
+  catch (e) {
+    say(`saves: no room to set aside (${e.message})`);
+    if (isQuotaError(e) && !await holdsPlayer() && globalThis.rnToRoot?.()) return new Promise(() => {});          // the page is leaving
   }
   if (!store) {
     try { store = await openIdbSaveBackend(opts.dbName || 'rn-mafia2-saves'); }
     catch (e) { say(`saves: browser storage off (${e.message}), using server /save`); return null; }
   }
+  // After boot stay on the same store. Reopen its manifest and retry once only on worker death.
+  // PUT/DELETE carry the desired state; the outer queue still owns the bytes and orders later writes.
+  let reopening;
+  const withStore = async op => {
+    const current = store;
+    try { return await op(current); }
+    catch (e) {
+      if (!current.lost) throw e;
+      if (store === current) {
+        say('saves: restarting the OPFS worker');
+        reopening ||= openOpfsSaveBackend(opts.subDir || 'rn-saves')
+          .then(next => { store = next; }).finally(() => { reopening = null; });
+        await reopening;
+      }
+      return op(store);
+    }
+  };
   const blobUrls = [];
   // boot reads the file list and then prepareEnv needs the same bytes: one worker round trip and one OPFS read.
   // apply() invalidates the cached snapshot so a write (videoconfig.cfg on a new profile) is in the next read.
   let loadP = null;
   let tail = Promise.resolve();              // one write at a time, its retries included: a later one must land last
-  const loadAll = () => (loadP ||= tail.then(() => store.loadAll()));
+  const loadAll = () => {
+    if (loadP) return loadP;
+    const p = loadP = tail.then(() => withStore(s => s.loadAll()));
+    p.catch(() => { if (loadP === p) loadP = null; });       // a failed read is asked again, not remembered
+    return p;
+  };
   return {
     backend: store.backend,
     apply(method, rel, isDir, body) {
@@ -497,7 +607,7 @@ async function openSaveStore(log, opts = {}) {
       const done = tail.then(async () => {
         for (let step = 0; ; step++) {
           try {
-            const r = await store.apply(method, rel, isDir, bytes);
+            const r = await withStore(s => s.apply(method, rel, isDir, bytes));
             loadP = null;
             persistStorage(false, say);
             return r;

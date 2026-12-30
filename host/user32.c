@@ -640,12 +640,15 @@ static int key_hook(Ctx *c, Msg m, int remove) {
     if (m.msg != 0x100 && m.msg != 0x101 && m.msg != 0x104 && m.msg != 0x105) return 0;
     return call_hook(c, next_hook(2, -1), remove ? 0 : 3, m.wp, m.lp) != 0;
 }
+// At 0x5a0f82 (tools/recomp/patches.py): [esi+8] is the frame time in whole milliseconds. 0 becomes a division by zero in 0x5acae0.
+void rn_frame_ms(Ctx *c) { if (!ld(c, c->r[ESI] + 8, 4)) st(c, c->r[ESI] + 8, 1, 4); }
 static uint32_t PeekMessageA_(Ctx *c) {
     uint32_t p = ARG(0), remove = ARG(4) & 1;
     Msg m;
     input_poll();
     rn_chapter_tick(c);
     rn_lua_tick(c);
+    rn_scene_tick(c);
     while (qhead != qtail) {
         m = queue[qhead % 256];
         int drop = key_hook(c, m, remove);
@@ -673,7 +676,7 @@ static uint32_t PeekMessageA_(Ctx *c) {
         if (last_pump_us && now >= last_pump_us && now - last_pump_us < 1500ULL) {
             for (int tries = 0; tries < 2000 && now >= last_pump_us && now - last_pump_us < 1500ULL; tries++) {
                 gil_release();
-                host_park_us(1500);
+                host_park_us((uint32_t)(1500 - (now - last_pump_us)));
                 gil_acquire();
                 win32_clock_sync();
                 now = now_us();

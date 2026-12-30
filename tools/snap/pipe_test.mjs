@@ -29,7 +29,7 @@ const srv = http.createServer((q, r) => {
   const [, tree, f] = q.url.split('?')[0].split('/');
   const head = { 'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp', 'Cache-Control': 'no-store', ETag: 'x' };
   if (q.url.startsWith('/out/')) { r.writeHead(200, head); return r.end(); }
-  if (!f) { r.writeHead(200, { ...head, 'Content-Type': 'text/html' }); return r.end('<!doctype html><canvas id=screen></canvas><script src="opfs_io.js"></script><script src="snap.js"></script>'); }
+  if (!f) { r.writeHead(200, { ...head, 'Content-Type': 'text/html' }); return r.end('<!doctype html><canvas id=screen></canvas><script src="release.js"></script><script src="opfs_io.js"></script><script src="epoch.js"></script><script src="snap.js"></script>'); }
   let body; try { body = file(tree === 'old' ? base : '', f); } catch { r.writeHead(404, head); return r.end(); }
   if (f === 'snap_worker.js' && fault) { const s = body.toString(), [a, b] = FAULTS[fault]; if (!s.includes(a)) throw Error('fault ' + fault + ' no longer applies'); body = s.replace(a, b); }
   r.writeHead(200, { ...head, 'Content-Type': 'text/javascript' }); r.end(body);

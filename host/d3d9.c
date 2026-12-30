@@ -4,6 +4,7 @@
 // first <method>", runtime). Base: RE-NFSU host/d3d9.c (COM graph) and payne2-RE (mailbox). Semantics follow the
 // D3D9 documentation and Wine's d3d9/wined3d where the documentation is silent.
 #include <stdatomic.h>
+#include <time.h>
 #ifdef __wasm_simd128__
 #include <wasm_simd128.h>
 #endif
@@ -13,6 +14,7 @@
 #else
 #include <sched.h>
 #endif
+#include <stddef.h>
 #include "host.h"
 #include "gpu.h"
 #include "sm3.h"
@@ -188,7 +190,7 @@ typedef struct {
     uint32_t sh_lo, sh_hi;
     uint32_t wr_frame;                  // buffers: dev.frames + 1 at the last writing Unlock (0 = never written)
     uint32_t sh_miss, sh_off_until;     // buffers: diffs in a row that saved < 1/4, and the present before which no shadow
-    uint32_t lock_ra;                   // return address of the last Lock (RN_D3D9_REDZONE reports)
+    uint32_t lock_ra;                   // return address of the last Lock (diagnostics)
     uint32_t lod, autogen, priority, fvf;
     uint32_t *blob, nblob;              // shader tokens / declaration elements
     uint16_t decl_streams;              // declarations: bitmask of streams present in elements
@@ -214,6 +216,10 @@ static uint32_t d3d9_reused_cnt, d3d9_destroyed_cnt;
 static int slot_free(int k);
 static void destroy(Obj *o);
 static void drop_mem(Obj *o);
+static void own_reset(Obj *o);
+static int own_on(void);
+static int own_can(Obj *o);
+static uint8_t *own_backed;
 
 static void free1_push(int k) {
     if (!free1_ring) free1_ring = malloc(sizeof(int) * MAXOBJ);
@@ -316,10 +322,13 @@ static void free_priv(Obj *o) {
 enum { SHADOW_FRAMES = 8, SHADOW_GAP = 256, SHADOW_RUNS = 32 };
 #define SHADOW_CAP ((size_t)64 << 20)
 static size_t shadow_bytes;
+static void cmap_free(Obj *o);
 static void obj_clear(Obj *o) {
+    own_reset(o);
     if (!o->destroyed && (o->gpu || o->mem || o->levels || o->blob || o->rec || o->snap || o->priv)) destroy(o);
     drop_mem(o);
     free(o->blob); o->blob = NULL; o->nblob = 0;
+    cmap_free(o);
     if (o->shadow) shadow_bytes -= o->size;
     free(o->shadow); o->shadow = NULL; o->sh_lo = o->sh_hi = 0; o->wr_frame = o->sh_miss = o->sh_off_until = 0;
     free_rec(o);
@@ -340,10 +349,8 @@ static void life_note(Ctx *c, uint32_t guest, int iface, int ev, uint32_t ra) {
     life[k].guest = guest; life[k].iface = iface; life[k].ev = ev; life[k].ra = ra; life[k].size = 8;
     life[k].tid = c && c->fs ? ld(c, c->fs + 0x24, 4) : 0; life[k].ms = (uint32_t)(now_us() / 1000);
 }
-static void rz_check(Obj *o, const char *when);
 static void drop_mem(Obj *o) {
     if (!o->mem) return;
-    rz_check(o, "free");
     uint32_t size = o->size ? o->size : 16;
     life_note(g_ctx, o->mem, o->iface, LIFE_MEMFREE, (uint32_t)(o - objs) + 1);
     life[(nlife - 1) & (LIFE_N - 1)].size = size;
@@ -591,7 +598,52 @@ static void free_id(uint32_t id) {
 // Shader constant blocks: a block is re-sent when a register the draw's shader reads changed since it was uploaded, when
 // the shader reads more registers than that block holds, or in a new packet. Register groups of 16 (one GPU_VC/gpu_uni
 // step); a wholesale change (Reset, a state block) dirties all of them.
-static struct { uint32_t serial, off, regs, mask; } cblk[2] = {{~0u, 0, 0, ~0u}, {~0u, 0, 0, ~0u}};
+static struct { uint32_t serial, off, regs, mask; Obj *sh; } cblk[2] = {{~0u, 0, 0, ~0u, NULL}, {~0u, 0, 0, ~0u, NULL}};
+typedef struct {
+    uint8_t ready, rel;
+    uint16_t count;
+    uint8_t regs[256];
+} Sm3CMap;
+static Sm3CMap *c_maps[MAXOBJ];
+static void cmap_free(Obj *o) {
+    size_t k = (size_t)(o - objs);
+    if (k < MAXOBJ && c_maps[k]) { free(c_maps[k]); c_maps[k] = NULL; }
+    if (cblk[0].sh == o) cblk[0].sh = NULL;
+    if (cblk[1].sh == o) cblk[1].sh = NULL;
+}
+static int is_ident_c(unsigned char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
+}
+static void sm3_parse_cmap(Obj *o, const char *wgsl, int is_ps) {
+    if (!o || !wgsl) return;
+    size_t k = (size_t)(o - objs);
+    if (k >= MAXOBJ) return;
+    Sm3CMap *cm = c_maps[k];
+    if (!cm) cm = c_maps[k] = calloc(1, sizeof *cm);
+    if (!cm || cm->ready) return;
+    const char *pat = is_ps ? "up.pc[" : "uc.c[";
+    size_t plen = is_ps ? 6 : 5;
+    uint8_t used[256] = {0};
+    int rel = 0;
+    const char *p = wgsl;
+    while ((p = strstr(p, pat)) != NULL) {
+        if (p > wgsl && is_ident_c((unsigned char)p[-1])) { p += plen; continue; }
+        p += plen;
+        const char *q = p;
+        uint32_t v = 0;
+        while (*q >= '0' && *q <= '9') { v = v * 10u + (uint32_t)(*q - '0'); q++; }
+        uint32_t lim = is_ps ? 224u : 256u;
+        if (q == p || *q != ']' || v >= lim) { rel = 1; break; }
+        used[v] = 1;
+        p = q + 1;
+    }
+    cm->rel = (uint8_t)rel;
+    cm->count = 0;
+    if (!rel) {
+        for (uint32_t i = 0; i < 256u; i++) if (used[i]) cm->regs[cm->count++] = (uint8_t)i;
+    }
+    cm->ready = 1;
+}
 static struct {
     uint32_t g_off[16];
     uint32_t tab_ser, tab_off, dirty;
@@ -604,9 +656,7 @@ static void consts_dirty(int mask) {
     if (mask & 1) { cblk[0].mask = ~0u; gblk[0].dirty = ~0u; }
     if (mask & 2) { cblk[1].mask = ~0u; gblk[1].dirty = ~0u; }
 }
-static uint32_t cblk_hw[2];   // RN_PKSTAT: highest register + 1 the game ever wrote per stage
 static void consts_dirty_regs(int k, uint32_t reg, uint32_t n) {
-    if (__builtin_expect(gpu_pkstat_on, 0) && reg + n > cblk_hw[k]) cblk_hw[k] = reg + n;
     uint32_t lo = reg / 16, hi = (reg + n + 15) / 16;
     uint32_t bits = hi >= 32 ? ~0u : ((1u << hi) - 1) & ~((1u << lo) - 1);
     cblk[k].mask |= bits;
@@ -667,6 +717,7 @@ static void release_gpu(Obj *o) {
     for (int k = 0; k < 8; k++) if (o->var_id[k]) { free_var_id(o->var_id[k]); o->var_id[k] = 0; }
 }
 static void destroy(Obj *o) {
+    own_reset(o);
     if (o->vram_size) {
         vram_used = vram_used >= o->vram_size ? vram_used - o->vram_size : 0;
         o->vram_size = 0;
@@ -682,7 +733,7 @@ static void destroy(Obj *o) {
         uint32_t n = o->levels * (o->iface == I_CUBE ? 6u : 1u);
         for (uint32_t l = 0; l < n; l++) {
             Obj *lv = &objs[o->level0 + l];
-            drop_mem(lv);
+            own_reset(lv); drop_mem(lv);
             lv->container = 0;
             lv->refs = 0;
             lv->destroyed = 1;
@@ -692,6 +743,7 @@ static void destroy(Obj *o) {
     }
     drop_mem(o);
     free(o->blob); o->blob = NULL; o->nblob = 0;
+    cmap_free(o);
     memset(&o->sm, 0, sizeof o->sm);
     free_rec(o);
     free(o->snap); o->snap = NULL;
@@ -1129,10 +1181,118 @@ static void upload(Obj *s, uint32_t y0, uint32_t y1, uint32_t z0, uint32_t z1) {
         if (direct) memcpy(o, row, bpr);
         else convert_row(s->fmt, row, s->w, o);
     }
-    uint32_t w10[10] = {id, img_lvl(s) & 255u, s->container ? (s->d > 1 ? z0 : s->layer) : 0, 0, y0, s->w, y1 - y0,
+    uint32_t layer = s->container ? (s->d > 1 ? z0 : s->layer) : 0;
+    if (own_on() && own_can(s) && y0 == 0 && y1 == s->h && z0 == 0 && z1 == 1) {
+        layer |= 0x10000u;                                  // tell web/gpu.js to store this full level in OPFS ownStore
+        if (own_backed) own_backed[s - objs] = 1;
+    } else if (own_backed && s->iface == I_SURFACE) {
+        own_backed[s - objs] = 0;
+    }
+    uint32_t w10[10] = {id, img_lvl(s) & 255u, layer, 0, y0, s->w, y1 - y0,
                         z1 - z0, bpr, off};
     gpu_cmd(GPU_TEXDATA, 10, w10);
     flush_big();
+}
+
+// RN_TEX_TELEMETRY=1: read-only D3DPOOL_MANAGED texture mutation / READONLY lock counters, one [TEX-TEL] line per 10 s.
+// Side arrays indexed by object slot (Obj and the snapshot format are untouched); off = one predicted branch per hook.
+#define TEL_SEEN 1u      // texture: counted as created
+#define TEL_LATE 2u      // texture: write lock > 2 s after creation
+#define TEL_REMUT 4u     // texture: late write to a level that had already been written
+#define TEL_WRITTEN 8u   // level: has had a write lock
+static int tel_on = -1;
+static uint8_t *tel_fl;
+static uint32_t *tel_born;          // texture slot: creation time, ms since tel_t0
+static uint32_t *tel_last;          // texture slot: last_write_ms (creation or non-READONLY lock), same clock
+static uint32_t *tel_writes;        // texture slot: write locks > 2 s after creation
+static uint64_t tel_t0, tel_next, tel_prev;
+static int tel_drop_mip0;            // RN_DROP_MIP0=1 at init (printed as preset=)
+static uint32_t cpu_size(const Obj *o);
+static struct {
+    uint32_t created, late, remut, late_w, ro_man, ro_all;    // late_w, ro_*: current window
+    uint64_t bytes, ro_man_after, ro_all_after;               // *_after: READONLY locks past t = 10 s
+} tel;
+static int tel_init(void) {
+    const char *e = getenv("RN_TEX_TELEMETRY");
+    if (e && !strcmp(e, "1")) {
+        tel_fl = calloc(MAXOBJ, 1); tel_born = calloc(MAXOBJ, sizeof *tel_born);
+        tel_last = calloc(MAXOBJ, sizeof *tel_last); tel_writes = calloc(MAXOBJ, sizeof *tel_writes);
+        tel_t0 = tel_prev = now_us(); tel_next = tel_t0 + 10000000u;
+        const char *d = getenv("RN_DROP_MIP0");
+        tel_drop_mip0 = d && !strcmp(d, "1");
+    }
+    return tel_on = tel_fl && tel_born && tel_last && tel_writes;
+}
+#define TEL_ON() __builtin_expect(tel_on != 0, 0) && (tel_on > 0 || tel_init())
+static void tel_create(const Obj *t, uint32_t nlevels) {
+    uint32_t k = id_of(t) - 1;
+    memset(tel_fl + t->level0, 0, nlevels);
+    tel_fl[k] = TEL_SEEN; tel_born[k] = (uint32_t)((now_us() - tel_t0) / 1000u);
+    tel_last[k] = tel_born[k]; tel_writes[k] = 0;
+    tel.created++; tel.bytes += t->size;
+}
+static void tel_lock(const Obj *s, uint32_t flags) {
+    uint32_t ms = (uint32_t)((now_us() - tel_t0) / 1000u), ro = flags & 0x10u;
+    int managed = s->container && s->pool == POOL_MANAGED;
+    if (ro) {
+        tel.ro_all++; tel.ro_man += managed;
+        if (ms > 10000u) { tel.ro_all_after++; tel.ro_man_after += managed; }
+        return;
+    }
+    if (!managed) return;
+    uint32_t k = s->container - 1, lv = id_of(s) - 1;
+    if (!(tel_fl[k] & TEL_SEEN)) { tel_fl[k] = TEL_SEEN; tel_born[k] = 0; tel.created++; tel.bytes += objs[k].size; }  // restored
+    tel_last[k] = ms;
+    if (ms - tel_born[k] > 2000u) {
+        tel.late_w++; tel_writes[k]++;
+        if (!(tel_fl[k] & TEL_LATE)) { tel_fl[k] |= TEL_LATE; tel.late++; }
+        if ((tel_fl[lv] & TEL_WRITTEN) && !(tel_fl[k] & TEL_REMUT)) { tel_fl[k] |= TEL_REMUT; tel.remut++; }
+    }
+    tel_fl[lv] |= TEL_WRITTEN;
+}
+static void tel_tick(void) {
+    uint64_t now = now_us();
+    if (now < tel_next) return;
+    double win = (double)(now - tel_prev) / 1e6, t = (double)(now - tel_t0) / 1e6, after = t > 10.5 ? t - 10.0 : 0.0;
+    uint32_t live = 0, kind[3] = {0, 0, 0};
+    uint64_t live_bytes = 0, q30_bytes = 0, q10_bytes = 0;
+    uint32_t q30 = 0, q10 = 0, ms = (uint32_t)((now - tel_t0) / 1000u);
+    uint64_t alloc_bytes = 0, q30_alloc_bytes = 0;   // CPU mirrors actually held (level mem), not logical size
+    uint32_t q30_alloc = 0;
+    int best[3] = {-1, -1, -1};          // live managed slots with the most late write locks
+    for (int k = 0; k < nobjs; k++) {
+        const Obj *o = &objs[k];
+        if (o->pool != POOL_MANAGED || !o->levels || (o->iface != I_TEXTURE && o->iface != I_CUBE && o->iface != I_VOLTEX)) continue;
+        live++; live_bytes += o->size; kind[o->iface == I_TEXTURE ? 0 : o->iface == I_CUBE ? 1 : 2]++;
+        uint32_t idle = ms >= tel_last[k] ? ms - tel_last[k] : 0;   // clock rewound by a snapshot: not quiet
+        uint64_t held = 0;
+        for (uint32_t l = 0, n = o->levels * (o->iface == I_CUBE ? 6u : 1u); l < n; l++) {
+            const Obj *lv = &objs[o->level0 + l];
+            if (lv->mem) held += cpu_size(lv);
+        }
+        alloc_bytes += held;
+        if (idle >= 30000u) { q30++; q30_bytes += o->size; q30_alloc += held != 0; q30_alloc_bytes += held; }
+        if (idle >= 10000u) { q10++; q10_bytes += o->size; }
+        for (int i = 0, cur = k; tel_writes[k] && i < 3; i++)
+            if (best[i] < 0 || tel_writes[cur] > tel_writes[best[i]]) { int tmp = best[i]; best[i] = cur; cur = tmp; if (cur < 0) break; }
+    }
+    char mut[192] = "none";          // slot:writes(WxHxD,levels,format as D3DFORMAT hex)
+    for (int i = 0, len = 0; i < 3 && best[i] >= 0; i++) {
+        const Obj *o = &objs[best[i]];
+        len += snprintf(mut + len, sizeof mut - (size_t)len, "%s%d:%u(%ux%ux%u,L%u,f=0x%x)", i ? "," : "", best[i], tel_writes[best[i]],
+                        (unsigned)o->w, (unsigned)o->h, (unsigned)o->d, (unsigned)o->levels, (unsigned)o->fmt);
+    }
+    double n = tel.created ? (double)tel.created : 1.0;
+    rn_log("[TEX-TEL] t=%.0fs created=%u/%.1fMiB live=%u/%.1fMiB(2d=%u cube=%u vol=%u) late_write=%u(%.1f%%) rewrite=%u(%.1f%%) "
+           "late_wlocks=%.1f/s ro_managed=%.2f/s ro_all=%.2f/s(%.0f/min) ro_after10s_avg=%.2f/%.2f/s "
+           "quiet30=%u/%.1fMiB quiet10=%u/%.1fMiB alloc=%.1fMiB quiet30_alloc=%u/%.1fMiB preset=%s top3=%s",
+           t, tel.created, (double)tel.bytes / 1048576.0, live, (double)live_bytes / 1048576.0, kind[0], kind[1], kind[2],
+           tel.late, 100.0 * tel.late / n, tel.remut, 100.0 * tel.remut / n, tel.late_w / win, tel.ro_man / win,
+           tel.ro_all / win, 60.0 * tel.ro_all / win, after ? tel.ro_man_after / after : 0.0, after ? tel.ro_all_after / after : 0.0,
+           q30, (double)q30_bytes / 1048576.0, q10, (double)q10_bytes / 1048576.0, (double)alloc_bytes / 1048576.0,
+           q30_alloc, (double)q30_alloc_bytes / 1048576.0, tel_drop_mip0 ? "drop_mip0" : "full", mut);
+    tel.late_w = tel.ro_man = tel.ro_all = 0;
+    tel_prev = now; tel_next = now + 10000000u;
 }
 
 static uint32_t new_texture(Ctx *c, int iface, uint32_t w, uint32_t h, uint32_t d, uint32_t levels, uint32_t usage,
@@ -1171,6 +1331,7 @@ static uint32_t new_texture(Ctx *c, int iface, uint32_t w, uint32_t h, uint32_t 
         s->container = tk; s->refs = 0; s->level = l; s->layer = face;
         t->size += s->size;
     }
+    if (TEL_ON() && pool == POOL_MANAGED) tel_create(t, levels * faces);
     if (pool != POOL_SYSTEMMEM && pool != POOL_SCRATCH) {
         t->gpu = tk;
         uint32_t gf = gf_of(f, NULL), flags = (usage & (U_RENDERTARGET | U_DEPTHSTENCIL)) ? 1u : 0u;
@@ -1220,38 +1381,281 @@ static void gen_mips(Obj *t) {
 // SYSTEMMEM texture through its LockRect wrapper 0x0179fe90 (ra 0x0179feb2) with 129 rows: 512 bytes past the level, which
 // on Windows land in the runtime's storage after it (the next mip level, INFERENCE) and here landed in the next guest heap
 // block, often a d3d9 COM object (8 bytes: vtable, index), so the render thread later called through a clobbered vtable
-// (bad IDirect3DVertexDeclaration9 / IDirect3DVertexShader9, a null Lock) at 202 s. RN_D3D9_REDZONE caught it.
+// (bad IDirect3DVertexDeclaration9 / IDirect3DVertexShader9, a null Lock) at 202 s.
 static uint32_t slack(const Obj *o) { return o->iface == I_SURFACE || o->iface == I_VOLUME ? o->pitch : 0; }
 static uint32_t cpu_size(const Obj *o) { return (o->size ? o->size : 16) + slack(o); }
 
-// RN_D3D9_REDZONE=<bytes> (diagnostic): each CPU copy gets that many 0xfd bytes after its end (and spare row), checked at
-// every Unlock and when the copy is freed. A changed byte is a guest write past the end of a locked buffer or level.
-static uint32_t rz_bytes = ~0u;
-static uint32_t redzone(void) {
-    if (rz_bytes == ~0u) rz_bytes = getenv("RN_D3D9_REDZONE") ? (uint32_t)atoi(getenv("RN_D3D9_REDZONE")) & ~3u : 0;
-    return rz_bytes;
-}
-static void rz_check(Obj *o, const char *when) {
-    if (!o->mem || !redzone()) return;
-    Ctx *c = g_ctx;
-    uint32_t sz = cpu_size(o), rz = redzone(), last = 0, n = 0;
-    const uint8_t *p = (const uint8_t *)G(o->mem + sz);
-    for (uint32_t i = 0; i < rz; i++) if (p[i] != 0xfd) { n++; last = i; }
-    if (!n) return;
-    static unsigned logged;
-    if (logged++ < 200)
-        rn_log("d3d9: REDZONE %s slot %u (%s) size %u fmt %u %ux%u usage %#x pool %u: %u bytes written past the end, up to +%u "
-               "(first words %08x %08x), last Lock ra %08x, at %s", iface_name[o->iface], (uint32_t)(o - objs) + 1,
-               o->container ? "texture level" : "own", o->size, o->fmt, o->w, o->h, o->usage, o->pool, n, last + 1,
-               ((const uint32_t *)p)[0], ((const uint32_t *)p)[1], o->lock_ra, when);
-    memset(G(o->mem + sz), 0xfd, rz);
-}
 static uint32_t lock_mem(Obj *o) {
     if (o->mem) return o->mem;
-    uint32_t sz = cpu_size(o), rz = redzone();
-    o->mem = guest_alloc(sz + rz);
-    if (rz && o->mem) { Ctx *c = g_ctx; memset(G(o->mem + sz), 0xfd, rz); }
+    o->mem = guest_alloc(cpu_size(o));
     return o->mem;
+}
+
+// Single-owner D3DPOOL_MANAGED with OPFS cold backing store.
+// Default ON whenever web/gpu.js reports OPFS SyncAccessHandle ready (box.own_ready == 1); RN_GPU_OWNS=0 disables,
+// RN_GPU_OWNS=1 forces even without OPFS (VRAM readback fallback).
+// Textures drop their guest CPU copy at UnlockRect (GPU_TEXDATA bit 16 already stored the bytes in OPFS); static VBs/IBs
+// drop after OWN_QUIET presents without a Lock (GPU_OWN_STORE writes to OPFS, budgeted at 2 MiB/frame). Lock() and
+// Quick Save read back directly from OPFS without stalling the GPU pipeline; GPU_RESTORE reloads from OPFS on device lost.
+enum { OWN_QUIET = 120, OWN_SCAN = 1024, OWN_SITES = 24, OWN_SWEEP_BUDGET = 2u << 20 };
+static uint32_t *own_last, *own_sum;
+static uint8_t *own_backed;
+static uint8_t *own_pin;                       // a buffer that was read back once is written in parts by the game: its copy stays
+static struct { uint32_t gone, relock, whole, skip; uint64_t bytes, dropped; double ms;
+    struct { uint32_t n; uint64_t bytes; double ms; } k[3];
+    struct { uint32_t ra, flags, kind, n; uint64_t bytes; } at[OWN_SITES]; } own_n;
+static uint32_t own_quiet;
+static int own_opfs, own_dead;                 // started on the page's disk store | that store broke: no copy is dropped any more
+static int own_draining;                       // 0 normal, 1 disk-full drain -> own_dead, 2 save-prep drain, 3 save-prep paused
+static int own_drain_k;
+static uint32_t own_drain_n, own_drain_no;
+static uint64_t own_drain_bytes, own_drain_t0;
+static int own_on(void) {
+    static int on = -1;
+    if (own_dead) return 0;
+    if (on >= 0) return on;
+    const char *e = getenv("RN_GPU_OWNS");
+    int want = -1;
+    if (e && !strcmp(e, "0")) want = 0;
+    else if (e && !strcmp(e, "1")) want = 1;
+    else {
+        int rdy = gpu_own_ready();
+        if (rdy == 0) return 0;                             // wait for web/gpu.js startup probe
+        want = own_opfs = (rdy == 1);
+    }
+    if (want) {
+        own_last = calloc(MAXOBJ, 4);
+        own_backed = calloc(MAXOBJ, 1);
+        own_pin = calloc(MAXOBJ, 1);
+        want = own_last && own_backed && own_pin;
+        if ((e = getenv("RN_OWN_QUIET"))) own_quiet = (uint32_t)atoi(e);
+        if (want) rn_log("d3d9: single-owner MANAGED resources ON (opfs=%d, quiet=%u)", gpu_own_ready() == 1, own_quiet);
+    }
+    return on = want;
+}
+static int own_gone(const Obj *o) { return own_last && (own_last[o - objs] >> 31); }
+static void own_reset(Obj *o) {
+    if (own_gone(o)) { own_n.gone--; own_n.bytes -= cpu_size(o); }
+    if (own_last) own_last[o - objs] = 0;
+    if (own_backed) own_backed[o - objs] = 0;
+    if (own_pin) own_pin[o - objs] = 0;
+    if (own_sum) own_sum[o - objs] = 0;
+}
+static void own_touch(Obj *o) { if (own_on() && !own_gone(o)) own_last[o - objs] = (dev.frames + 1u) & 0x7fffffffu; }
+static int own_can(Obj *o) {
+    if (!o->mem || o->locked || o->destroyed || o->size < 4096) return 0;
+    if (o->iface == I_VB || o->iface == I_IB) return o->pool == POOL_MANAGED && o->gpu && !(own_pin && own_pin[o - objs]);
+    if (o->iface != I_SURFACE || !o->container) return 0;
+    const Obj *t = owner(o); int direct;
+    if (t->pool != POOL_MANAGED || t->iface == I_VOLTEX || (t->usage & U_AUTOGENMIPMAP) || !img_id(o)) return 0;
+    uint32_t g = gf_of(o->fmt, &direct);
+    if (!direct || g == GF_DEPTH || g == GF_NONE) return 0;
+    return !is_dxt(o->fmt) || !((o->w | o->h) & 3);
+}
+static uint32_t own_same, own_diff;
+static uint32_t own_hash(Obj *o) {
+    Ctx *c = g_ctx;
+    uint32_t h = 2166136261u, row = o->size, n = 1, step = 0;
+    if (o->iface == I_SURFACE && !is_dxt(o->fmt)) { row = o->w * fmt_bits(o->fmt) / 8; n = o->h; step = o->pitch; }
+    for (uint32_t y = 0; y < n; y++) { const uint8_t *p = (const uint8_t *)G(o->mem + y * step); for (uint32_t i = 0; i < row; i++) h = (h ^ p[i]) * 16777619u; }
+    return h | 1u;
+}
+static void own_check(Obj *o) {
+    uint32_t k = (uint32_t)(o - objs);
+    if (!own_sum || !own_sum[k] || !o->mem) return;
+    if (own_hash(o) == own_sum[k]) own_same++;
+    else if (own_diff++ < 40) rn_log("own: CHECK slot %u %s fmt %u %ux%u size %u: readback mismatch", k + 1, iface_name[o->iface], o->fmt, o->w, o->h, o->size);
+    own_sum[k] = 0;
+}
+static uint32_t own_drop(Obj *o) {
+    static int chk = -1;
+    if (chk < 0) { const char *e = getenv("RN_OWN_CHECK"); chk = e && !strcmp(e, "1") && (own_sum || (own_sum = calloc(MAXOBJ, 4))); }
+    if (chk) own_sum[o - objs] = own_hash(o);
+    uint32_t stored = 0;
+    if (!own_backed[o - objs]) {
+        if (o->iface == I_SURFACE) {
+            upload(o, 0, o->h, 0, 1);
+            stored = o->size;
+        } else if (o->iface == I_VB || o->iface == I_IB) {
+            Ctx *c = g_ctx;
+            uint32_t n = (o->size + 3u) & ~3u, boff;
+            uint8_t *p = gpu_blob(n, &boff);
+            memcpy(p, G(o->mem), o->size);
+            if (n > o->size) memset(p + o->size, 0, n - o->size);
+            uint32_t w3[3] = {o->gpu, o->size, boff};
+            gpu_cmd(GPU_OWN_STORE, 3, w3);
+            own_backed[o - objs] = 1;
+            flush_big();
+            stored = o->size;
+        }
+    }
+    own_n.gone++; own_n.bytes += cpu_size(o); own_n.dropped += cpu_size(o);
+    drop_mem(o);
+    own_last[o - objs] = 1u << 31;
+    return stored;
+}
+static int own_mem(Obj *o) {
+    if (!lock_mem(o)) return 0;
+    own_n.gone--; own_n.bytes -= cpu_size(o);
+    own_last[o - objs] = (dev.frames + 1u) & 0x7fffffffu;
+    return 1;
+}
+static int own_ask(Obj *o) {
+    Ctx *c = g_ctx;
+    if (!own_mem(o)) return 0;
+    if (o->iface != I_SURFACE) gpu_read_q(o->gpu, 0, 0, 0, (o->size + 3u) & ~3u, 0, G(o->mem));
+    else gpu_read_q(img_id(o), img_lvl(o) & 255, img_lvl(o) >> 8, o->w, o->h, o->pitch, G(o->mem));
+    return 1;
+}
+static void own_wait(void) {
+    submit(0);
+    int had = rn_hl_held, dd = d3d9_release_all();
+    if (had) gil_release();
+    gpu_wait_read();
+    if (had) gil_acquire();
+    d3d9_reacquire(dd);
+}
+static int own_gm(void) { if (!rn_par || rn_hl_held) return 0; int dd = d3d9_release_all(); gil_acquire(); d3d9_reacquire(dd); return 1; }
+static void own_ungm(int took) { if (took) { int dd = d3d9_release_all(); gil_release(); d3d9_reacquire(dd); } }
+// The game's texture copy (mafia2.exe 0x017ad538..0x017ad5c4) locks each level whole with no flag and memcpys every row into it: it
+// never reads. A mark put in place of the old bytes survived in 0 of 6,977 of its locks (113 MB) over a city lap, and reading those
+// bytes back cost 1.5 s of short waits, with frames of 519 ms. Its caller address stands for D3DLOCK_DISCARD.
+enum { LOCK_WRAPPER_RA = 0x0179feb2, TEXCOPY_RA = 0x017ad56d };
+static int own_back(Obj *o, int whole, uint32_t flags, uint32_t ra) {
+    if (!own_gone(o)) return 1;
+    int took = own_gm(), ok = 1;
+    if (own_gone(o)) {
+        if (whole && ((flags & 0x2000u) || ra == TEXCOPY_RA)) { if ((ok = own_mem(o))) { own_n.skip++; if (own_sum) own_sum[o - objs] = 0; } }
+        else {
+            double t = (double)now_us();
+            wait_slot();
+            if ((ok = own_ask(o))) {
+                own_wait(); own_check(o);
+                int k = o->iface == I_VB ? 1 : o->iface == I_IB ? 2 : 0, i = 0;
+                t = ((double)now_us() - t) / 1000;
+                if (k) own_pin[o - objs] = 1;          // paid the readback once: keep this CPU copy instead of dropping it again
+                own_n.relock++; own_n.whole += (uint32_t)whole; own_n.ms += t;
+                own_n.k[k].n++; own_n.k[k].bytes += o->size; own_n.k[k].ms += t;
+                flags = flags << 1 | (uint32_t)whole;
+                while (i < OWN_SITES - 1 && own_n.at[i].n && (own_n.at[i].ra != ra || own_n.at[i].flags != flags || own_n.at[i].kind != (uint32_t)k)) i++;
+                own_n.at[i].ra = ra; own_n.at[i].flags = flags; own_n.at[i].kind = (uint32_t)k; own_n.at[i].n++; own_n.at[i].bytes += o->size;
+            }
+        }
+    }
+    own_ungm(took);
+    return ok;
+}
+static int d3d9_own_step(uint32_t budget_us, uint32_t max_bytes) {
+    if (!own_last || !own_n.gone) { own_drain_k = nobjs; return 1; }
+    uint64_t t0 = now_us(), bytes = 0;
+    uint32_t batch = 0;
+    while (own_drain_k < nobjs) {
+        int k = own_drain_k++;
+        if (!own_gone(&objs[k])) continue;
+        if (!own_ask(&objs[k])) { own_drain_no++; continue; }
+        uint32_t sz = objs[k].size;
+        bytes += sz; own_drain_bytes += sz; own_drain_n++;
+        if (++batch >= 16 || bytes >= max_bytes) {
+            own_wait();
+            batch = 0;
+            if (bytes >= max_bytes || now_us() - t0 >= budget_us) break;
+        }
+    }
+    if (batch) own_wait();
+    return own_drain_k >= nobjs || !own_n.gone;
+}
+void d3d9_own_drain_start(void) {
+    if (!own_last || !own_n.gone || own_draining == 1) return;
+    if (own_draining == 2 || own_draining == 3) { own_drain_t0 = now_us(); return; }
+    own_draining = 2; own_drain_k = 0; own_drain_n = own_drain_no = 0;
+    own_drain_bytes = 0; own_drain_t0 = now_us();
+}
+void d3d9_own_drain_cancel(void) {
+    if (own_draining == 2 || own_draining == 3) own_draining = 0;
+}
+int d3d9_own_all(void) {
+    if (own_draining == 2 || own_draining == 3) own_draining = 0;
+    if (!own_last || !own_n.gone) return 1;
+    uint32_t n = 0, no = 0; uint64_t t = now_us(), bytes = 0;
+    for (int k = 0; k < nobjs; k++) if (own_gone(&objs[k])) {
+        if (!own_ask(&objs[k])) { no++; continue; }
+        bytes += objs[k].size;
+        if (!(++n & 63)) own_wait();
+    }
+    own_wait();
+    if (own_sum) { for (int k = 0; k < nobjs; k++) if (!own_gone(&objs[k])) own_check(&objs[k]); rn_log("own: CHECK %u same, %u different", own_same, own_diff); }
+    // Every copy is back in WASM memory: truncate OPFS backing file to free ~170 MB of OPFS quota before quick.rnsnap writes.
+    if (!no && own_backed) {
+        memset(own_backed, 0, MAXOBJ);
+        uint32_t w4[4] = {0, 0, 0, 2};
+        gpu_cmd(GPU_OWN_RESTORE, 4, w4);
+        submit(0);
+    }
+    rn_log("d3d9: %u copies (%.1f MB) restored before save in %.0f ms, %u without memory", n, (double)bytes / 1048576, (double)(now_us() - t) / 1000, no);
+    return !no;
+}
+uint32_t d3d9_own_gone(void) { return own_n.gone; }
+static void own_sweep(void) {
+    static int at;
+    if (!own_on() || !nobjs) return;
+    int took = own_gm();
+    // The player's disk filled up: restore all dropped copies incrementally (<=3 ms / 4 MiB per Present) instead of stalling one frame 378-636 ms.
+    if (own_opfs && gpu_own_ready() == 2 && own_draining != 1) {
+        own_draining = 1; own_drain_k = 0; own_drain_n = own_drain_no = 0;
+        own_drain_bytes = 0; own_drain_t0 = now_us();
+    }
+    if (own_draining == 3) {
+        if (now_us() - own_drain_t0 > 30000000ull) own_draining = 0;   // safety release if save never came
+        own_ungm(took);
+        return;
+    }
+    if (own_draining) {
+        wait_slot();
+        if (d3d9_own_step(3000, 4u << 20)) {
+            if (!own_drain_no && own_backed) {
+                memset(own_backed, 0, MAXOBJ);
+                uint32_t w4[4] = {0, 0, 0, 2};
+                gpu_cmd(GPU_OWN_RESTORE, 4, w4);
+                submit(0);
+            }
+            if (own_draining == 1) {
+                own_dead = 1;
+                own_draining = 0;
+                rn_log("d3d9: disk store broken, single-owner resources OFF (%u copies, %.1f MB restored over %.0f ms, %s)",
+                       own_drain_n, (double)own_drain_bytes / 1048576, (double)(now_us() - own_drain_t0) / 1000,
+                       !own_drain_no ? "every copy is back" : "some copies stay on the GPU: no memory");
+            } else {
+                rn_log("d3d9: %u copies (%.1f MB) drained before save over %.0f ms, %u without memory",
+                       own_drain_n, (double)own_drain_bytes / 1048576, (double)(now_us() - own_drain_t0) / 1000, own_drain_no);
+                own_drain_t0 = now_us();
+                own_draining = 3;   // stay paused until save completes or cancels so nothing re-drops before stop
+            }
+        }
+        own_ungm(took);
+        return;
+    }
+    uint32_t budget = OWN_SWEEP_BUDGET;
+    for (int i = 0; i < OWN_SCAN && i < nobjs; i++) {
+        if (++at >= nobjs) at = 0;
+        Obj *o = &objs[at];
+        if ((own_last[at] >> 31) || !own_can(o)) continue;
+        if (!own_last[at]) own_touch(o);
+        else if (dev.frames + 1u - own_last[at] > (o->iface == I_SURFACE ? own_quiet : OWN_QUIET)) {
+            uint32_t s = own_drop(o);
+            if (s >= budget) break;
+            budget -= s;
+        }
+    }
+    own_ungm(took);
+    if (dev.frames % 600) return;
+    rn_log("own: %u copies gone (%.1f MB), %.1f MB dropped so far, %u locks read back (%u whole) in %.0f ms, %u discards not read; "
+           "tex %u %.1f MB %.0f ms, vb %u %.1f MB %.0f ms, ib %u %.1f MB %.0f ms", own_n.gone, (double)own_n.bytes / 1048576,
+           (double)own_n.dropped / 1048576, own_n.relock, own_n.whole, own_n.ms, own_n.skip,
+           own_n.k[0].n, (double)own_n.k[0].bytes / 1048576, own_n.k[0].ms, own_n.k[1].n, (double)own_n.k[1].bytes / 1048576, own_n.k[1].ms,
+           own_n.k[2].n, (double)own_n.k[2].bytes / 1048576, own_n.k[2].ms);
+    for (int i = 0; i < OWN_SITES && own_n.at[i].n; i++)
+        rn_log("own:   Lock from %08x flags %#x %s %s: %u, %.1f MB", own_n.at[i].ra, own_n.at[i].flags >> 1, own_n.at[i].flags & 1 ? "whole" : "part",
+               own_n.at[i].kind == 1 ? "vb" : own_n.at[i].kind ? "ib" : "tex", own_n.at[i].n, (double)own_n.at[i].bytes / 1048576);
 }
 
 // LockRect of a surface: pitch and the pointer to (x, y). A GPU-only surface (render target) is read back first.
@@ -1261,6 +1665,7 @@ static uint32_t lock_rect(Ctx *c, Obj *s, uint32_t out, uint32_t rect, uint32_t 
     if ((flags & 0x10) && s->container && !s->level && gpu_base(owner(s))) {
         static int warned;
         if (!warned++) rn_log("d3d9: RN_DROP_MIP0 cannot read back a discarded level 0");
+        if (TEL_ON()) tel_lock(s, flags);   // count the refused READONLY attempt too
         return D3DERR_INVALIDCALL;
     }
     uint32_t off = 0, y0 = 0, y1 = s->h;
@@ -1271,6 +1676,9 @@ static uint32_t lock_rect(Ctx *c, Obj *s, uint32_t out, uint32_t rect, uint32_t 
         off = is_dxt(s->fmt) ? (y / 4) * s->pitch + (x / 4) * (s->fmt == F_DXT1 ? 8u : 16u) : y * s->pitch + x * (fmt_bits(s->fmt) / 8);
         y0 = (uint32_t)r[1]; y1 = (uint32_t)r[3];
     }
+    uint32_t ra = ld(c, c->r[ESP], 4);
+    if (ra == LOCK_WRAPPER_RA) ra = ld(c, c->r[ESP] + 0x20, 4);     // the game's LockRect wrapper 0x0179fe90 (8 bytes of locals): its caller
+    if (!own_back(s, !rect, flags, ra)) return D3DERR_OUTOFVIDEOMEMORY;
     int fresh = !s->mem;
     if (!lock_mem(s)) return D3DERR_OUTOFVIDEOMEMORY;
     if (fresh && img_id(s) && (s->usage & (U_RENDERTARGET | U_DEPTHSTENCIL)) && !(flags & 0x2000u)) {
@@ -1278,6 +1686,7 @@ static uint32_t lock_rect(Ctx *c, Obj *s, uint32_t out, uint32_t rect, uint32_t 
         read_now(img_id(s), img_lvl(s), s->w, s->h, s->pitch, G(s->mem));
     }
     s->locked = 1; s->lock_flags = (int)flags; s->lock_lo = y0; s->lock_hi = y1; s->lock_ra = ld(c, c->r[ESP], 4);
+    if (TEL_ON()) tel_lock(s, flags);
     st(c, out, s->pitch, 4); st(c, out + 4, s->mem + off, 4);
     return D3D_OK;
 }
@@ -1290,11 +1699,12 @@ static uint32_t unlock_rect(Obj *s) {
         drop_mem(s);
         return D3D_OK;
     }
-    rz_check(s, "UnlockRect");
     if (!(s->lock_flags & 0x10)) {                          // D3DLOCK_READONLY: nothing changed
-        upload(s, s->lock_lo, s->lock_hi, 0, 1);
+        int full = own_on() && own_can(s) && !own_quiet;
+        upload(s, full ? 0 : s->lock_lo, full ? s->h : s->lock_hi, 0, 1);
         if (s->container && s->level == 0 && !(s->lock_flags & 0x8000)) gen_mips(&objs[s->container - 1]);
     }
+    if (own_on() && own_can(s)) { if (own_quiet) own_touch(s); else own_drop(s); }
     return D3D_OK;
 }
 static uint32_t lock_box(Ctx *c, Obj *v, uint32_t out, uint32_t box, uint32_t flags) {
@@ -1309,12 +1719,12 @@ static uint32_t lock_box(Ctx *c, Obj *v, uint32_t out, uint32_t box, uint32_t fl
     }
     lock_mem(v);
     v->locked = 1; v->lock_flags = (int)flags; v->lock_lo = z0; v->lock_hi = z1; v->lock_ra = ld(c, c->r[ESP], 4);
+    if (TEL_ON()) tel_lock(v, flags);
     st(c, out, v->pitch, 4); st(c, out + 4, v->slice, 4); st(c, out + 8, v->mem + off, 4);
     return D3D_OK;
 }
 static uint32_t unlock_box(Obj *v) {
     if (!v->locked) return D3DERR_INVALIDCALL;
-    rz_check(v, "UnlockBox");
     v->locked = 0;
     if (!(v->lock_flags & 0x10)) upload(v, 0, v->h, v->lock_lo, v->lock_hi);
     return D3D_OK;
@@ -1356,6 +1766,7 @@ static uint32_t IDirect3DSurface9_GetDC(Ctx *c) {
     if (!(o->fmt == F_X8R8G8B8 || o->fmt == F_A8R8G8B8 || o->fmt == F_R5G6B5 || o->fmt == F_X1R5G5B5 || o->fmt == F_A1R5G5B5 || o->fmt == F_R8G8B8))
         return D3DERR_INVALIDCALL;
     lock_mem(o); o->locked = 2;
+    if (TEL_ON()) tel_lock(o, 0);
     st(c, ARG(1), 0xd3d90000u | id_of(o), 4);
     return D3D_OK;
 }
@@ -1769,6 +2180,7 @@ static double present_screen_wait(void) {
     return vw;
 }
 static void device_restore(void);
+extern void rn_voice_arrive(Ctx *);      // host/language.inc
 static uint32_t IDirect3DDevice9_Present(Ctx *c) {
     DEV();
     Obj *bb = obj_k(dev.backbuf);
@@ -1780,9 +2192,16 @@ static uint32_t IDirect3DDevice9_Present(Ctx *c) {
     device_restore();
     rn_ffwd_present();
     rn_telem.presents++;
+    rn_voice_arrive(c);
     if (__builtin_expect(rn_prof_va_on, 0)) rn_prof_va_present();
     dev.frames++;
+    if (TEL_ON()) tel_tick();
     free_dead();
+    own_sweep();
+    // The engine streams textures through a fixed pool of objects that never die, so every street pairs them anew and texture
+    // death alone never drops a bind group: +5,700 per lap of the same 12 places, 45,000 and climbing (2026-12-23), in this heap
+    // and in the GPU worker. After 28 min or more players' games stopped with Aborted(OOM). One not drawn for 1,800 frames goes.
+    if (binds) gpu_tab_sweep(binds, 1800, 256, drop_binds);
     if (!rn_ffwd_on()) rn_telem.vsync_ms += present_screen_wait();
     return D3D_OK;
 }
@@ -1988,7 +2407,6 @@ static uint32_t set_const(Ctx *c, void *dst, uint32_t lim, uint32_t esz, int sta
         if (((a0 ^ b0) | (a1 ^ b1)) == 0) return D3D_OK;
         memcpy(d, s, 16);
         if (stage >= 0) {
-            if (__builtin_expect(gpu_pkstat_on, 0) && start + 1 > cblk_hw[stage]) cblk_hw[stage] = start + 1;
             uint32_t bit = 1u << (start >> 4);
             cblk[stage].mask |= bit;
             gblk[stage].dirty |= bit;
@@ -2010,7 +2428,6 @@ static uint32_t set_const(Ctx *c, void *dst, uint32_t lim, uint32_t esz, int sta
             }
         }
         if (changed) {
-            if (__builtin_expect(gpu_pkstat_on, 0) && start + n > cblk_hw[stage]) cblk_hw[stage] = start + n;
             cblk[stage].mask |= changed;
             gblk[stage].dirty |= changed;
         }
@@ -2153,8 +2570,9 @@ static uint32_t shader_len(Ctx *c, uint32_t p) {
     }
     return 0;
 }
-static void send_shader(uint32_t id, int ps, const Sm3 *sm, const uint32_t *tok, uint32_t n, uint16_t cmp, const Sm3Border *bd, int clip) {
+static void send_shader(Obj *o, uint32_t id, int ps, const Sm3 *sm, const uint32_t *tok, uint32_t n, uint16_t cmp, const Sm3Border *bd, int clip) {
     char *wgsl = sm3_wgsl_memo(tok, n, cmp, bd, clip, sm);
+    if (o && wgsl) sm3_parse_cmap(o, wgsl, ps);
     uint32_t m = wgsl ? (uint32_t)strlen(wgsl) : 0, m4 = (m + 3u) & ~3u;
     uint32_t total = 22 + n + m4 / 4;
     uint32_t *w = calloc(total, 4);
@@ -2196,7 +2614,7 @@ static int shader_use(Obj *o, uint32_t id, const PsKey *key) {
     int ok = sm && sm3_decode(sm, o->blob, o->nblob, err, sizeof err) == 0, ps = o->iface == I_PS;
     if (ok) {
         if (!o->sm.major) sm3_capture_meta(&o->sm, sm);
-        if (id) send_shader(id, ps, sm, o->blob, o->nblob, key ? key->cmp : 0, key ? &key->b : NULL, key ? key->clip : 0);
+        if (id) send_shader(o, id, ps, sm, o->blob, o->nblob, key ? key->cmp : 0, key ? &key->b : NULL, key ? key->clip : 0);
     } else {
         rn_log("d3d9: %s shader %u: %s: its draws are skipped", ps ? "pixel" : "vertex", o->gpu, err);
         o->sm.major = SM_BAD;
@@ -2313,6 +2731,8 @@ static uint32_t diff_next(const uint8_t *x, const uint8_t *y, uint32_t a, uint32
 static uint32_t buf_lock(Ctx *c, Obj *o) {
     uint32_t off = ARG(1), sz = ARG(2), out = ARG(3), flags = ARG(4);
     if (!out) return D3DERR_INVALIDCALL;
+    if (!own_back(o, !off && (!sz || sz >= o->size), flags, ld(c, c->r[ESP], 4))) return D3DERR_OUTOFVIDEOMEMORY;
+    own_touch(o);
     if (off > o->size) off = o->size;                         // D3D9 clamps; a 0 size locks to the end
     if (!sz || off + sz > o->size) sz = o->size - off;
     if (!o->locked) { o->lock_lo = off; o->lock_hi = off + sz; o->lock_flags = (int)flags; }
@@ -2324,9 +2744,10 @@ static uint32_t buf_lock(Ctx *c, Obj *o) {
 }
 static uint32_t buf_unlock(Ctx *c, Obj *o) {
     if (!o->locked) return D3D_OK;
-    rz_check(o, "Unlock");
     if (--o->locked) return D3D_OK;
+    own_touch(o);
     if (!o->gpu || (o->lock_flags & 0x10) || o->lock_hi <= o->lock_lo) return D3D_OK;
+    if (own_backed) own_backed[o - objs] = 0;
     uint32_t lo = o->lock_lo & ~3u, hi = (o->lock_hi + 3u) & ~3u;
     if (hi > ((o->size + 3u) & ~3u)) hi = (o->size + 3u) & ~3u;
     // Relocked buffers rewrite a few KB of a large range: upload only the byte runs that differ from what the GPU buffer
@@ -2600,7 +3021,8 @@ static void draw(Ctx *c, uint32_t type, const DrawIdx *ix, uint32_t up_off, uint
             if (base && t[T_MAXLEVEL]) t[T_MAXLEVEL]--;
             nbw += D_TEXN;
             if (tx && tx->gpu) trefs[ntref++] = tx->gpu;
-            if (tx && ds_fmt(tx->fmt) && tx->fmt != F_INTZ && tx->iface == I_TEXTURE) cmp |= (uint16_t)(1u << k);
+            if (tx && ds_fmt(tx->fmt) && tx->fmt != F_INTZ && tx->iface == I_TEXTURE &&
+                !(ps->sm.cube_used >> k & 1) && ps->sm.samp_type[k] != 4) cmp |= (uint16_t)(1u << k);
             if (ps->sm.samp_type[k] == 4) vol |= (uint16_t)(1u << k);
             uint32_t g = tx ? gf_of(tx->fmt, NULL) : GF_BGRA8;
             if (!(cmp >> k & 1) && (g == GF_RGBA32F || g == GF_RG32F || g == GF_R32F || g == GF_RG16)) f32 |= (uint16_t)(1u << k);
@@ -2740,6 +3162,7 @@ static void draw(Ctx *c, uint32_t type, const DrawIdx *ix, uint32_t up_off, uint
     if (nobundle < 0) nobundle = getenv("RN_NOBUNDLE") && !strcmp(getenv("RN_NOBUNDLE"), "1");
     int use_dt_grp = !nobundle && !instanced;
 #else
+    int nobundle = 0;
     int use_dt_grp = 0;
 #endif
     if (use_dt_grp) {
@@ -2770,39 +3193,70 @@ static void draw(Ctx *c, uint32_t type, const DrawIdx *ix, uint32_t up_off, uint
                 gblk[k].g_off[g] = goff >> 4;
                 gblk[k].valid_mask |= (uint16_t)(1u << g);
                 gblk[k].dirty &= ~(1u << g);
-                if (__builtin_expect(gpu_pkstat_on, 0)) {
-                    gpu_stat_uni_delta += 256u;
-                    gpu_stat_uni_k[k] += dup ? 0u : 256u;
-                    if (dup) gpu_stat_uni_dupg += 256u;
-                }
             }
             uint32_t top_g = 32u - (uint32_t)__builtin_clz(cg);
             uint32_t tbytes = ((top_g + 3u) >> 2) * 16u;
             memcpy(gpu_uni16(tbytes, &gblk[k].tab_off), gblk[k].g_off, tbytes);
             gblk[k].tab_ser = ser;
             gblk[k].tab_mask = (uint16_t)(gblk[k].valid_mask & (top_g >= 16u ? 0xffffu : ((1u << top_g) - 1u)));
-            if (__builtin_expect(gpu_pkstat_on, 0)) gpu_stat_uni_k[k] += tbytes;
             uoff[k] = gblk[k].tab_off;
         }
     } else {
+        static uint64_t cuh[2][4096];
+        static uint32_t cus[2][4096], cuo[2][4096], cul[2][4096];
+        uint8_t ctmp[4096];
         for (int k = 0; k < 2; k++) {
+            Obj *sh = k ? ps : vs;
+            const Sm3CMap *cm = nobundle ? c_maps[sh - objs] : NULL;
+            if (cm && cm->ready && !cm->rel) {
+                if (cm->count == 0) { uoff[k] = 0; continue; }
+                uint32_t cg = sh->sm.const_groups;
+                if (cblk[k].serial == ser && cblk[k].sh == sh && !(cblk[k].mask & cg)) {
+                    uoff[k] = cblk[k].off;
+                    continue;
+                }
+                const uint8_t *base = k ? (const uint8_t *)dev.s.psf : (const uint8_t *)dev.s.vsf;
+                uint32_t cnt = cm->count, used_b = cnt * 16u;
+                for (uint32_t j = 0; j < cnt; j++) memcpy(ctmp + j * 16u, base + (uint32_t)cm->regs[j] * 16u, 16u);
+                uint64_t hh = 1469598103934665603ull ^ ((uint64_t)used_b << 32);
+                for (uint32_t b2 = 0; b2 < used_b; b2 += 8u) { uint64_t w; memcpy(&w, ctmp + b2, 8); hh = (hh ^ w) * 1099511628211ull; }
+                uint32_t slot = (uint32_t)(hh >> 52), off;
+                const uint8_t *prev = (cus[k][slot] == ser + 1u && cuh[k][slot] == hh && cul[k][slot] == used_b)
+                    ? gpu_uni_at(cuo[k][slot], used_b) : NULL;
+                int dup = prev && !memcmp(prev, ctmp, used_b);
+                if (dup) {
+                    off = cuo[k][slot];
+                } else {
+                    uint32_t pbytes = (used_b + 255u) & ~255u;
+                    uint8_t *dst = gpu_uni(pbytes, &off);
+                    memcpy(dst, ctmp, used_b);
+                    if (pbytes > used_b) memset(dst + used_b, 0, pbytes - used_b);
+                    cus[k][slot] = ser + 1u; cuh[k][slot] = hh; cuo[k][slot] = off; cul[k][slot] = used_b;
+                }
+                cblk[k].serial = ser; cblk[k].off = off; cblk[k].regs = 0; cblk[k].sh = sh;
+                cblk[k].mask &= ~cg;
+                uoff[k] = off;
+                continue;
+            }
             uint32_t want = (uint32_t)(nreg[k] + 15) & ~15u;
             if (!want) want = 16;
             uint32_t read = want / 16, mask = cblk[k].mask;
-            if (cblk[k].serial != ser || cblk[k].regs < want || (mask & (read >= 32 ? ~0u : (1u << read) - 1))) {
-                if (__builtin_expect(gpu_pkstat_on, 0)) {
-                    uint32_t rm = read >= 32 ? ~0u : (1u << read) - 1, grown = cblk[k].regs < want ? rm & ~((1u << (cblk[k].regs / 16)) - 1) : 0;
-                    gpu_stat_uni_delta += cblk[k].serial != ser ? 16u * want : 256u * (uint32_t)__builtin_popcount((mask | grown) & rm);
+            if (cblk[k].serial != ser || cblk[k].sh != NULL || cblk[k].regs < want || (mask & (read >= 32 ? ~0u : (1u << read) - 1))) {
+                const uint8_t *src = k ? (const uint8_t *)dev.s.psf : (const uint8_t *)dev.s.vsf;
+                uint32_t bytes = 16u * want;
+                uint64_t hh = 1469598103934665603ull ^ ((uint64_t)bytes << 32);
+                for (uint32_t b2 = 0; b2 < bytes; b2 += 8u) { uint64_t w; memcpy(&w, src + b2, 8); hh = (hh ^ w) * 1099511628211ull; }
+                uint32_t slot = (uint32_t)(hh >> 52), off;
+                const uint8_t *prev = (cus[k][slot] == ser + 1u && cuh[k][slot] == hh && cul[k][slot] == bytes)
+                    ? gpu_uni_at(cuo[k][slot], bytes) : NULL;
+                int dup = prev && !memcmp(prev, src, bytes);
+                if (dup) {
+                    off = cuo[k][slot];
+                } else {
+                    memcpy(gpu_uni(bytes, &off), src, bytes);
+                    cus[k][slot] = ser + 1u; cuh[k][slot] = hh; cuo[k][slot] = off; cul[k][slot] = bytes;
                 }
-                memcpy(gpu_uni(16 * want, &cblk[k].off), k ? (void *)dev.s.psf : (void *)dev.s.vsf, 16 * want);
-                if (__builtin_expect(gpu_pkstat_on, 0)) {
-                    gpu_stat_uni_pack += 16u * (uint32_t)(nreg[k] > 0 ? nreg[k] : 1);
-                    gpu_stat_uni_k[k] += 16u * want;
-                    if (want >= 256) gpu_stat_uni_rel += 16u * want;
-                    uint32_t h = (cblk_hw[k] + 15) & ~15u;
-                    gpu_stat_uni_hw += 16u * (h && h < want ? h : want);
-                }
-                cblk[k].serial = ser; cblk[k].regs = want; cblk[k].mask = 0;
+                cblk[k].serial = ser; cblk[k].off = off; cblk[k].regs = want; cblk[k].sh = NULL; cblk[k].mask = 0;
             }
             uoff[k] = cblk[k].off;
         }
@@ -2849,7 +3303,6 @@ static void draw(Ctx *c, uint32_t type, const DrawIdx *ix, uint32_t up_off, uint
                 memcpy(gpu_uni(sizeof um, &um_off), &um, sizeof um);
                 um_last_full256 = 1;
             }
-            if (__builtin_expect(gpu_pkstat_on, 0)) gpu_stat_uni_pack += um.af[3] ? sizeof um : 64u;
             um_last = um; um_serial = ser;
         }
         um_last_ds = cur_ds; um_last_tri = cur_tri; um_last_ps1 = cur_ps1;
@@ -2858,6 +3311,7 @@ static void draw(Ctx *c, uint32_t type, const DrawIdx *ix, uint32_t up_off, uint
     // The record.
     uint32_t ns = (uint32_t)__builtin_popcount(used);
     uint32_t *w = gpu_draw(X_STREAM + 2 * ns);
+    if (bind) gpu_tab_touch(binds, bind);
     w[X_PIPE] = pipe; w[X_BINDS] = bind;
     w[X_UV] = uoff[0]; w[X_UP] = uoff[1]; w[X_UM] = um_off;
     w[X_RT] = img_id(rt); w[X_RTL] = img_lvl(rt); w[X_DS] = ds ? img_id(ds) : 0; w[X_SRGB] = srgbw;
@@ -2909,6 +3363,8 @@ static uint32_t IDirect3DDevice9_DrawIndexedPrimitive(Ctx *c) {
     int i32 = ib->fmt == F_INDEX32;
     DrawIdx ix;
     if (type == 6 || !ib->gpu) {                          // fans, or a SYSTEMMEM index buffer: indices through the arena
+        if (!own_back(ib, 1, 0, ld(c, c->r[ESP], 4))) return D3DERR_OUTOFVIDEOMEMORY;
+        own_touch(ib);
         uint32_t m = type == 6 ? 3 * count : n, ioff, *ip = gpu_idx(m, &ioff);
         const uint8_t *src = (const uint8_t *)G(ib->mem) + startidx * (i32 ? 4u : 2u);
         for (uint32_t k = 0; k < m; k++) {
@@ -3143,65 +3599,30 @@ static uint32_t IDirect3DQuery9_GetData(Ctx *c) {
         const char *e = getenv("RN_SYNC_QUERY");
         q_sync_mode = (e && e[0] && e[0] != '0') ? 1 : 0;
     }
-    // Occlusion query readiness mode (default 2 = wait already-submitted queries, never fake 1024;
-    // RN_QMODE=1/sfalse = pure native S_FALSE without futex wait; RN_QMODE=0/legacy = old fake-1024).
-    static int q_mode = -1, q_stat = -1;
-    if (__builtin_expect(q_mode < 0, 0)) {
-        const char *m = getenv("RN_QMODE");
-        if (!m || !m[0]) q_mode = 2;
-        else if (!strcmp(m, "sfalse")) q_mode = 1;
-        else if (!strcmp(m, "legacy")) q_mode = 0;
-        else q_mode = atoi(m);
-        const char *st = getenv("RN_QSTAT");
-        q_stat = (st && st[0] && st[0] != '0') ? 1 : 0;
-    }
-    static uint32_t qs_f0_ok, qs_f0_nr, qs_f1_ok, qs_f1_nr, qs_sub_nr, qs_unsub_nr, qs_v0, qs_vnz, qs_last_f;
-    static double qs_wait_ms;
+    // Occlusion query readiness: wait for already-submitted queries; never fake 1024.
     int ready = (int32_t)(gpu_queries_done() - o->qwant) >= 0;
     if (o->type == 9 && !q_sync_mode) {
         int submitted = (int32_t)(queries_submitted - o->qwant) >= 0;
-        if (__builtin_expect(q_stat, 0)) {
-            if (flags & 1) { if (ready) qs_f1_ok++; else qs_f1_nr++; }
-            else           { if (ready) qs_f0_ok++; else qs_f0_nr++; }
-            if (!ready) { if (submitted) qs_sub_nr++; else qs_unsub_nr++; }
-            if (dev.frames >= qs_last_f + 120) {
-                fprintf(stderr, "qstat f=%u f0_ok=%u f0_nr=%u f1_ok=%u f1_nr=%u sub_nr=%u unsub_nr=%u v0=%u vnz=%u wait_ms=%.1f\n",
-                        dev.frames, qs_f0_ok, qs_f0_nr, qs_f1_ok, qs_f1_nr, qs_sub_nr, qs_unsub_nr, qs_v0, qs_vnz, qs_wait_ms);
-                qs_f0_ok = qs_f0_nr = qs_f1_ok = qs_f1_nr = qs_sub_nr = qs_unsub_nr = qs_v0 = qs_vnz = 0;
-                qs_wait_ms = 0.0;
-                qs_last_f = dev.frames;
-            }
-        }
         // Pipelined async D3DQUERYTYPE_OCCLUSION: Mafia II polls frame N-1's queries in frame N (0x1733770 -> 0x17ab360).
         // Returning S_FALSE on flags=0 causes 0x17337f7 to write 0 pixels (snapping visible halos off and resetting the
         // smooth fade at 0x174d832), while returning a fake 1024 on FLUSH flashes occluded halos full-bright. When the
         // query was already submitted in an earlier Present, waiting once via futex lands the whole previous-frame batch
         // without splitting the current command encoder or busy-spinning 0x17ab3d0.
-        if (q_mode == 2 && !ready && submitted) {
-            uint64_t tw0 = q_stat ? now_us() : 0;
+        if (!ready && submitted) {
             int dd = d3d9_release_all();
             gil_release();
             uint32_t q = gpu_wait_queries(o->qwant, 30000);
             gil_acquire();
             d3d9_reacquire(dd);
-            if (__builtin_expect(q_stat, 0)) qs_wait_ms += (double)(now_us() - tw0) / 1000.0;
             ready = (int32_t)(q - o->qwant) >= 0;
         }
         if (!ready) {
-            if (q_mode != 0) {
-                if ((flags & 1) && !submitted) submit(0);
-                return S_FALSE;
-            }
-            if (!(flags & 1)) return S_FALSE;
-            uint32_t v = 1024u;
-            if (out && size) memcpy(G(out), &v, 4);
-            if (__builtin_expect(q_stat, 0)) qs_vnz++;
-            return D3D_OK;
+            if ((flags & 1) && !submitted) submit(0);
+            return S_FALSE;
         }
         uint32_t r = q_res ? __atomic_load_n(&q_res[idx(o)], __ATOMIC_ACQUIRE) : Q_UNSET;
         uint32_t v = (r != Q_UNSET) ? r : 0u;
         if (out && size) memcpy(G(out), &v, 4);
-        if (__builtin_expect(q_stat, 0)) { if (v) qs_vnz++; else qs_v0++; }
         return D3D_OK;
     }
     // Exact synchronous path for D3DQUERYTYPE_EVENT (type 8) and ?syncquery=1 opt-out.
@@ -3396,19 +3817,29 @@ static void replay_objects(const char *why) {
             for (uint32_t l = 0; o->gpu && l < o->levels * (o->iface == I_CUBE ? 6u : 1u); l++) {
                 Obj *lv = &objs[o->level0 + l];
                 if (lv->mem) { upload(lv, 0, lv->h, 0, lv->d ? lv->d : 1); nl++; }
+                else if (own_gone(lv)) {
+                    uint32_t w4[4] = {img_id(lv), img_lvl(lv) & 255u, lv->layer, 0};
+                    gpu_cmd(GPU_OWN_RESTORE, 4, w4);
+                    nl++;
+                }
             }
-        } else if ((o->iface == I_VB || o->iface == I_IB) && o->gpu && o->mem) {
-            uint32_t n = (o->size + 3u) & ~3u, boff;
-            uint8_t *p = gpu_blob(n, &boff);
-            memcpy(p, G(o->mem), o->size);
-            memset(p + o->size, 0, n - o->size);
-            uint32_t w[5] = {o->gpu, 0, n, boff, 0};
-            gpu_cmd(GPU_BUFDATA, 5, w);
-            o->sh_lo = o->sh_hi = 0;                       // the next Unlock uploads its whole range
-            flush_big();
+        } else if ((o->iface == I_VB || o->iface == I_IB) && o->gpu) {
+            if (o->mem) {
+                uint32_t n = (o->size + 3u) & ~3u, boff;
+                uint8_t *p = gpu_blob(n, &boff);
+                memcpy(p, G(o->mem), o->size);
+                memset(p + o->size, 0, n - o->size);
+                uint32_t w[5] = {o->gpu, 0, n, boff, 0};
+                gpu_cmd(GPU_BUFDATA, 5, w);
+                o->sh_lo = o->sh_hi = 0;                       // the next Unlock uploads its whole range
+                flush_big();
+            } else if (own_gone(o)) {
+                uint32_t w4[4] = {o->gpu, 0, 0, 1};
+                gpu_cmd(GPU_OWN_RESTORE, 4, w4);
+            }
         }
     }
-    rn_log("%s: d3d9 replayed %u targets, %u textures (%u levels uploaded), %u buffers, %u declarations", why, nt, nx, nl, nb, nd);
+    rn_log("%s: d3d9 replayed %u targets, %u textures (%u levels uploaded), %u buffers, %u declarations (own_gone=%u)", why, nt, nx, nl, nb, nd, own_n.gone);
 }
 // The page lost its GPU device (driver reset, sleep, GPU process crash) and opened a new one: forget every id the old one was
 // given and send the live objects again. Runs on the presenting thread, between two frames. Contents that only the GPU had
@@ -3428,8 +3859,60 @@ static void device_restore(void) {
     replay_objects("gpu device restored");
     rn_log("gpu device restored in %.0f ms", (double)(now_us() - t0) / 1000);
 }
+// An epoch (host/snap.c) leaves the dropped copies where they are. They sit in the disk store already and do not change while they are gone, so
+// the epoch only needs the store's index as of this point of the command stream: GPU_OWN_RESTORE kind 4 has web/gpu.js keep it, and
+// d3d9_snap_save adds which objects were gone. Returns the mark's number, 0 = nothing is gone, OWN_NOMARK = a copy lives on the GPU only.
+static uint32_t own_marked;
+uint32_t d3d9_own_mark(void) {
+    static uint32_t last;
+    own_marked = 0;
+    if (!own_n.gone) return 0;
+    if (!own_opfs || own_dead || gpu_own_ready() != 1) return OWN_NOMARK;
+    struct timespec ts;                                    // the real clock: now_us goes back with a restore, and would repeat a kept mark
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint32_t m = (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
+    if (m <= last) m = last + 1;
+    if (!m || m == OWN_NOMARK) m = 1;
+    last = own_marked = m;
+    uint32_t w4[4] = {m, 0, 0, 4};
+    gpu_cmd(GPU_OWN_RESTORE, 4, w4);                       // goes out with the next packet: nothing waits for it here
+    return m;
+}
+// The end of the d3d9 section, absent when nothing was gone: {mark, n, has sums, n x {slot, sum}}.
+static void own_save(FILE *f) {
+    if (!own_marked || !own_n.gone) return;
+    uint32_t h[3] = {own_marked, 0, own_sum != NULL};
+    for (int k = 0; k < nobjs; k++) h[1] += (uint32_t)own_gone(&objs[k]);
+    SNAP_W(f, h);
+    for (uint32_t k = 0; k < (uint32_t)nobjs; k++) if (own_gone(&objs[k])) { uint32_t e[2] = {k, own_sum ? own_sum[k] : 0}; SNAP_W(f, e); }
+    own_marked = 0;
+}
+static _Atomic uint32_t own_adopted;                       // web/gpu.js answers a kind 3: 1 = the store has that index, 2 = it does not
+static int own_load(FILE *f) {
+    uint32_t h[3];
+    if (!SNAP_R(f, h)) return 1;                           // the section ended: every copy is in guest memory
+    for (uint64_t t0 = now_us(); !gpu_own_ready() && now_us() - t0 < 10000000;) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); }
+    if (!own_on() || !own_opfs || gpu_own_ready() != 1) { rn_log("snap: %u copies are in the disk store, which does not open here", h[1]); return 0; }
+    if (h[2] && !own_sum) own_sum = calloc(MAXOBJ, 4);
+    for (uint32_t k = 0; k < h[1]; k++) {
+        uint32_t e[2];
+        if (!SNAP_R(f, e) || e[0] >= (uint32_t)nobjs || objs[e[0]].mem) return 0;
+        own_last[e[0]] = 1u << 31; own_backed[e[0]] = 1;
+        if (own_sum) own_sum[e[0]] = e[1];
+        own_n.gone++; own_n.bytes += cpu_size(&objs[e[0]]);
+    }
+    own_adopted = 0;
+    uint32_t w4[4] = {h[0], 0, (uint32_t)(uintptr_t)&own_adopted, 3};
+    gpu_cmd(GPU_OWN_RESTORE, 4, w4);
+    submit(0);
+    for (uint64_t t0 = now_us(); !own_adopted && now_us() - t0 < 10000000;) { struct timespec ts = {0, 200000}; nanosleep(&ts, NULL); }
+    rn_log("snap: d3d9 %u copies (%.1f MB) stay in the disk store, mark %u: %s", own_n.gone, (double)own_n.bytes / 1048576, h[0],
+           own_adopted == 1 ? "found" : own_adopted ? "NOT there" : "no answer");
+    return own_adopted == 1;
+}
 static int rec_fn_index(HostFn fn) { for (int k = 0; k < d3d9_api_count; k++) if (d3d9_apis[k].fn == fn) return k; return -1; }
 int d3d9_snap_save(FILE *f) {
+    static uint32_t lost_logged = ~0u;                     // an epoch every ten seconds: say it when it changes
     if (dev.recording) { rn_log("snap: d3d9 is recording a state block"); return 0; }
     for (int k = 0; k < nobjs; k++) {
         if (objs[k].locked) { rn_log("snap: d3d9 object %d is locked", k + 1); return 0; }
@@ -3443,7 +3926,7 @@ int d3d9_snap_save(FILE *f) {
         gil_release(); gil_acquire();
         d3d9_reacquire(dd);
     }
-    uint32_t osz = sizeof(Obj), dsz = sizeof dev, lost = 0;
+    uint32_t osz = (uint32_t)sizeof(Obj) | 0x80000000u, dsz = sizeof dev, lost = 0;
     SNAP_W(f, osz); SNAP_W(f, dsz);
     typeof(dev) d = dev;
     d.rec = NULL; d.nrec = d.caprec = 0;
@@ -3455,48 +3938,88 @@ int d3d9_snap_save(FILE *f) {
     uint8_t has_q = q_res != NULL;
     SNAP_W(f, has_q);
     if (has_q) fwrite(q_res, 4, (size_t)nobjs, f);
+    // About 60,000 objects, 21.5 MB: one copy into a block and one fwrite per block. A locked fwrite per field stopped the game 13 to 50 ms
+    // at every commit of the session log. The bytes are the same ones.
+    enum { BLK = 256 << 10 };
+    static uint8_t *blk;
+    if (!blk && !(blk = malloc(BLK + sizeof(Obj) + 64))) return 0;
+    size_t bn = 0;
+#define BLK_FLUSH() do { if (bn) fwrite(blk, 1, bn, f); bn = 0; } while (0)
     for (int k = 0; k < nobjs; k++) {
-        Obj o = objs[k];
-        memset(&o.sm, 0, sizeof o.sm); o.blob = NULL; o.rec = NULL; o.snap = NULL; o.priv = NULL;
-        o.shadow = NULL; o.sh_lo = o.sh_hi = 0;      // host copy of a buffer (52555dc): rebuilt by later unlocks
-        memset(o.var_id, 0, sizeof o.var_id);
-        if (o.qstate == 2) o.qwant = 0;
-        SNAP_W(f, o);
         const Obj *src = &objs[k];
-        if (src->nblob) fwrite(src->blob, 4, src->nblob, f);
-        for (uint32_t r = 0; r < src->nrec; r++) {
-            Rec rr = src->rec[r];
-            int fi = rec_fn_index(rr.fn);
-            if (fi < 0) { rn_log("snap: d3d9 state block record without a method"); return 0; }
-            rr.fn = (HostFn)(uintptr_t)fi;
-            SNAP_W(f, rr);
+        if (bn >= BLK) BLK_FLUSH();
+        if (src->destroyed && !src->refs && !src->gpu && !src->mem && !src->container && !src->levels &&
+            !src->blob && !src->nrec && !src->snap && !src->priv && !bound(k)) {
+            blk[bn++] = 0;
+            memcpy(blk + bn, &src->guest, sizeof src->guest); bn += sizeof src->guest;
+            continue;
         }
-        uint8_t has_snap = src->snap != NULL;
-        SNAP_W(f, has_snap);
-        if (has_snap) fwrite(src->snap, sizeof(Snap), 1, f);
-        uint32_t np = 0;
-        for (Priv *p = src->priv; p; p = p->next) np++;
-        SNAP_W(f, np);
-        for (Priv *p = src->priv; p; p = p->next) { fwrite(p->guid, 16, 1, f); SNAP_W(f, p->n); SNAP_W(f, p->flags); fwrite(p->data, 1, p->n, f); }
+        blk[bn++] = 1;
+        Obj *o = (Obj *)(blk + bn);                    // unaligned: written through memset and memcpy only
+        memcpy(o, src, sizeof *o); bn += sizeof *o;
+#define BLK_ZERO(m) memset((uint8_t *)o + offsetof(Obj, m), 0, sizeof o->m)
+        BLK_ZERO(sm); BLK_ZERO(blob); BLK_ZERO(rec); BLK_ZERO(snap); BLK_ZERO(priv);
+        BLK_ZERO(shadow); BLK_ZERO(sh_lo); BLK_ZERO(sh_hi);      // host copy of a buffer (52555dc): rebuilt by later unlocks
+        BLK_ZERO(var_id);
+        if (src->qstate == 2) BLK_ZERO(qwant);
+#undef BLK_ZERO
+        if (!src->nblob && !src->nrec && !src->snap && !src->priv) { memset(blk + bn, 0, 5); bn += 5; }   // has_snap, np
+        else {
+            BLK_FLUSH();
+            if (src->nblob) fwrite(src->blob, 4, src->nblob, f);
+            for (uint32_t r = 0; r < src->nrec; r++) {
+                Rec rr = src->rec[r];
+                int fi = rec_fn_index(rr.fn);
+                if (fi < 0) { rn_log("snap: d3d9 state block record without a method"); return 0; }
+                rr.fn = (HostFn)(uintptr_t)fi;
+                SNAP_W(f, rr);
+            }
+            uint8_t has_snap = src->snap != NULL;
+            SNAP_W(f, has_snap);
+            if (has_snap) fwrite(src->snap, sizeof(Snap), 1, f);
+            uint32_t np = 0;
+            for (Priv *p = src->priv; p; p = p->next) np++;
+            SNAP_W(f, np);
+            for (Priv *p = src->priv; p; p = p->next) { fwrite(p->guid, 16, 1, f); SNAP_W(f, p->n); SNAP_W(f, p->flags); fwrite(p->data, 1, p->n, f); }
+        }
         lost += src->gpu && src->iface == I_SURFACE && !src->container;
         if ((src->iface == I_TEXTURE || src->iface == I_CUBE) && src->gpu && (src->usage & (U_RENDERTARGET | U_DEPTHSTENCIL))) lost++;
     }
-    rn_log("snap: d3d9 %d object slots, %u render targets/depth surfaces whose contents are not saved", nobjs, lost);
+    BLK_FLUSH();
+#undef BLK_FLUSH
+    own_save(f);
+    if (lost != lost_logged) rn_log("snap: d3d9 %d object slots, %u render targets/depth surfaces whose contents are not saved", nobjs, lost);
+    lost_logged = lost;
     return 1;
 }
 int d3d9_snap_load(FILE *f, Ctx *c) {
     (void)c;
     uint32_t osz, dsz;
-    if (!SNAP_R(f, osz) || osz != sizeof(Obj) || !SNAP_R(f, dsz) || dsz != sizeof dev || !SNAP_R(f, dev)) return 0;
+    if (!SNAP_R(f, osz)) return 0;
+    int o_sparse = (osz & 0x80000000u) != 0;
+    if ((osz & 0x7fffffffu) != sizeof(Obj) || !SNAP_R(f, dsz) || dsz != sizeof dev || !SNAP_R(f, dev)) return 0;
     int ffp[2];
     uint8_t has_q;
     if (!SNAP_R(f, d3d9_obj) || !SNAP_R(f, vtables) || !SNAP_R(f, nobjs) || nobjs < 0 || nobjs > MAXOBJ || !SNAP_R(f, top) ||
         !SNAP_R(f, run_at) || !SNAP_R(f, run_n) || !SNAP_R(f, cursor) || !SNAP_R(f, fvf_decl_cache) || !SNAP_R(f, fvf_code) ||
         !SNAP_R(f, nfvf) || !SNAP_R(f, vram_used) || !SNAP_R(f, vtx_ss) || !SNAP_R(f, cursor_shown) || !SNAP_R(f, ffp) || !SNAP_R(f, has_q)) return 0;
     if (!objs) objs = calloc(MAXOBJ, sizeof *objs);
+    if (own_last) memset(own_last, 0, MAXOBJ * 4u);
+    if (own_backed) memset(own_backed, 0, MAXOBJ);
+    if (own_pin) memset(own_pin, 0, MAXOBJ);
+    if (own_sum) memset(own_sum, 0, MAXOBJ * 4u);
+    for (int k = 0; k < MAXOBJ; k++) if (c_maps[k]) { free(c_maps[k]); c_maps[k] = NULL; }
+    cblk[0].sh = cblk[1].sh = NULL; cblk[0].serial = cblk[1].serial = ~0u;
+    memset(&own_n, 0, sizeof own_n);
+    own_draining = 0; own_drain_k = 0;
     if (has_q) { if (!q_res) q_res = calloc(MAXOBJ, 4); if (fread(q_res, 4, (size_t)nobjs, f) != (size_t)nobjs) return 0; }
     for (int k = 0; k < nobjs; k++) {
         Obj *o = &objs[k];
+        if (o_sparse) {
+            uint8_t tag;
+            if (!SNAP_R(f, tag)) return 0;
+            if (!tag) { memset(o, 0, sizeof *o); o->destroyed = 1; if (!SNAP_R(f, o->guest)) return 0; continue; }
+        }
         if (!SNAP_R(f, *o)) return 0;
         o->shadow = NULL;                            // a host pointer of the saving process (a Ch2 restore freed it in buf_unlock)
         if (o->nblob) { o->blob = malloc(4u * o->nblob); if (fread(o->blob, 4, o->nblob, f) != o->nblob) return 0; }
@@ -3525,6 +4048,7 @@ int d3d9_snap_load(FILE *f, Ctx *c) {
     ffp_ps[0] = ffp[0] ? &objs[ffp[0] - 1] : NULL;
     ffp_ps[1] = ffp[1] ? &objs[ffp[1] - 1] : NULL;
     queries_sent = queries_submitted = 0;
+    if (!own_load(f)) return 0;
     replay_objects("snap");
     return 1;
 }
@@ -3584,4 +4108,7 @@ EMSCRIPTEN_KEEPALIVE uint32_t rn_d3d9_mem(void) {
     }
     return (uint32_t)(uintptr_t)d3d9_mem_buf;
 }
+EMSCRIPTEN_KEEPALIVE uint32_t rn_own_drain_start(void) { d3d9_own_drain_start(); return own_n.gone; }
+EMSCRIPTEN_KEEPALIVE void rn_own_drain_cancel(void) { d3d9_own_drain_cancel(); }
+EMSCRIPTEN_KEEPALIVE uint32_t rn_own_gone(void) { return own_n.gone; }
 #endif

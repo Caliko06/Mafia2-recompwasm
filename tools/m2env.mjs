@@ -12,10 +12,58 @@ export const M2 = JSON.parse(execFileSync('python3', [resolve(here, 'm2env.py'),
 export const ROOT = M2.ROOT;
 if (M2.M2_TMP && !process.env.TMPDIR) { mkdirSync(M2.M2_TMP, { recursive: true }); process.env.TMPDIR = M2.M2_TMP; }
 
+const CLEANUPS = new Set();
+let sigWired = false;
+let sigShuttingDown = false;
+const SIG_CODE = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
+
+export function onSignalCleanup(fn) {
+  CLEANUPS.add(fn);
+  if (!sigWired) {
+    sigWired = true;
+    for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      process.on(sig, () => {
+        if (sigShuttingDown) return;
+        sigShuttingDown = true;
+        const code = SIG_CODE[sig] || 143;
+        const t = setTimeout(() => process.exit(code), 3000);
+        t.unref();
+        Promise.allSettled([...CLEANUPS].map(f => Promise.resolve().then(f))).finally(() => process.exit(code));
+      });
+    }
+  }
+  return () => CLEANUPS.delete(fn);
+}
+
+const WRAPPED = Symbol('m2env.sigwrap');
+
+function wrapPlaywright(pw) {
+  if (!pw || pw[WRAPPED]) return pw;
+  pw[WRAPPED] = true;
+  for (const name of ['chromium', 'webkit', 'firefox']) {
+    const bt = pw[name];
+    if (!bt) continue;
+    for (const method of ['launch', 'launchPersistentContext']) {
+      if (typeof bt[method] !== 'function') continue;
+      const orig = bt[method].bind(bt);
+      bt[method] = async (...args) => {
+        const handle = await orig(...args);
+        const drop = onSignalCleanup(() => handle.close().catch(() => {}));
+        if (typeof handle.once === 'function') {
+          handle.once('disconnected', drop);
+          handle.once('close', drop);
+        }
+        return handle;
+      };
+    }
+  }
+  return pw;
+}
+
 export function loadPlaywright() {
   const roots = [ROOT, process.cwd(), homedir(), '/opt/homebrew/lib', '/usr/local/lib'];
   try { roots.push(resolve(execFileSync('npm', ['root', '-g'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(), '..')); } catch {}
-  for (const r of roots) { try { return createRequire(r + '/node_modules/')('playwright'); } catch {} }
+  for (const r of roots) { try { return wrapPlaywright(createRequire(r + '/node_modules/')('playwright')); } catch {} }
   throw new Error('playwright not found: run `npm install playwright` in the repository (tools/setup.sh checks it)');
 }
 
@@ -28,9 +76,10 @@ export function chromeOpts(opts = {}) {
 
 // tools/serve_demo.py arguments for this machine. Optional inputs are passed only when they are there, and the boot
 // pack only when tools/boot_pack.py says it matches the game folder (it rebuilds a missing or stale one).
-export function serveArgs({ build, port, saveDir, webDir, pack = true, game, physx, movies }) {
+export function serveArgs({ build, port, saveDir, webDir, pack = true, game, physx, movies, parentPid = process.pid }) {
   const a = [resolve(ROOT, 'tools/serve_demo.py'), '--port', String(port), '--build', resolve(build),
              '--web-dir', resolve(webDir || build + '/web'), '--save-dir', saveDir, '--dir', game || M2.M2_GAME];
+  if (parentPid) a.push('--parent-pid', String(parentPid));
   const px = physx || M2.M2_PHYSX, mv = movies || M2.M2_MOVIES;
   if (px && existsSync(px)) a.push('--physx-dir', px);
   if (mv && existsSync(mv)) a.push('--movies-dir', mv);

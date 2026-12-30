@@ -72,8 +72,7 @@
 #define CH_SAVEMGR_PTR   0x01ac0c50u    // SaveMgr* (0x473cbf)
 #define CH_SAVEMGR_LATEST 0x011c3690u   // SaveMgr::GetLatestSave(uint32_t saveLine), thiscall, ret 4
 // MainMenu settings pass (GOG mafia2.exe), once per boot. Always logs the live APEX level. RN_APEX_DEFAULT=2 (web/boot.js
-// sets it only when the save store has no profile.dat, i.e. a new profile) applies APEX PhysX High; RN_FRESH_MAX_QUALITY=1
-// (opt-in, default OFF) also raises AF/AO/Shadow/Geom to native max and implies APEX High:
+// sets it only when the save store has no profile.dat, i.e. a new profile) applies APEX PhysX High, 1 Medium:
 // - VideoSettings singleton 0x1cc7fd0 (0xb328c0): +0x10 AF, +0x14 AO, +0x18 ShadowQ, +0x1c GeomDetail, +0x44 renOpts*.
 //   Setters (thiscall, ret 4): 0xb50050 AF, 0xb500a0 AO, 0xb500d0 ShadowQ, 0xb50100 GeomDetail.
 // - C_GameApexModule singleton 0x1ab4474 (0x408590): +0x10 ApexMgr* (0x1abcae8, +0x34 NxApexScene*, +0xd0 clothOn,
@@ -150,7 +149,9 @@ enum { CH_MENU_REPORT = 1, CH_MENU_APEX = 2, CH_MENU_VIDEO = 4, CH_MENU_VIDEO_SE
 // RN_VIDEO_DEFAULT="AF,AO,Shadow,Geom" (web/boot.js: the light preset on a new profile): the game's own Options values a
 // fresh profile starts with, through the same VideoSettings setters the Options menu uses; the player can raise them there.
 static uint32_t ch_vid_def[4];
+static uint32_t ch_apex_def = 2;        // RN_APEX_DEFAULT: 1 = the game's Medium, 2 = High
 static int ch_menu_pending = CH_MENU_REPORT;
+int rn_language_changed(void);          // host/language.inc
 static char ch_jump_str[64];
 static int ch_jump_m, ch_jump_p, ch_jump_s;
 static uint32_t ch_jump_seq, ch_jump_done, ch_jump_exiting;
@@ -319,6 +320,9 @@ static uint32_t chapter_post_(Ctx *c) {
 // (0x409eea) but calls ApexMgr::SetLevel (vt+0x150) only when the live level (vt+0x14c = 0x542730 -> ApexMgr +0x1d4) and
 // the new one are both nonzero (0x409ed6, 0x409eda): off <-> on waits for the next start, where 0x409da0 applies the
 // saved choice (0x409df7). Checked only right after the player's choice: during boot the two differ for a moment.
+// The level reaches two numbers and one switch (SetLevel 0x5383d0; a scan of direct readers of +0x18 and +0x1d4 found no other): the resource
+// budgets of the effects scene (+0x28, 0x556fb0: Medium 20,000, High 100,000) and of the cloth scene (+0x90, 0x54a430: 3,000 and 15,000),
+// and on/off (+0x1d8, 0x542710). A level that is not 0, 1 or 2 is Medium in the Options binding and leaves both budgets at 0 in SetLevel.
 #define CH_APEXOPT_SLOT 0x0195b3b8u
 #define CH_APEXOPT_ORIG 0x00847850u     // stdcall, ret 4
 #define CH_APEXMOD      0x01ab4474u
@@ -364,6 +368,37 @@ static uint32_t menu_bind_kb_(Ctx *c) {
     c->r[ECX] = saved_ecx;
     return inp;
 }
+// The live NxApexScene 0x409da0 needs, or 0 while the module is still starting.
+static int ch_apex_scene(Ctx *c) {
+    uint32_t amgr = ld(c, CH_APEXMOD_ADDR + 0x10u, 4);
+    uint32_t scene = ch_ptr_ok(c, amgr, 0x1d8u) ? ld(c, amgr + 0x34u, 4) : 0u;
+    uint32_t vt = ch_ptr_ok(c, scene, 4u) ? ld(c, scene, 4) : 0u;
+    return ch_ptr_ok(c, vt, 0x38u) && ld(c, vt + 0x34u, 4) != 0u;
+}
+// Store level 1 (Medium) or 2 (High) in C_GameParams["ApexPhysx"] and apply it now, as the game does at its own start.
+static void ch_apex_set(Ctx *c, uint32_t lvl) {
+    uint32_t saved_ecx = c->r[ECX], gp = ld(c, CH_GAMEPARAMS_P, 4), pname = ld(c, CH_APEX_PARAM_S, 4);
+    uint32_t map_vt = ch_ptr_ok(c, gp, 0x10u) ? ld(c, gp + 4u, 4) : 0u;
+    uint32_t find_fn = ch_ptr_ok(c, map_vt, 0x3cu) ? ld(c, map_vt + 0x38u, 4) : 0u;
+    if (!pname || !find_fn) return;
+    c->r[ECX] = gp + 4u;
+    uint32_t pitem = call_guest(c, find_fn, 1, &pname);
+    uint32_t pvt = !c->halt && ch_ptr_ok(c, pitem, 8u) ? ld(c, pitem, 4) : 0u;
+    uint32_t type_fn = ch_ptr_ok(c, pvt, 0x1cu) ? ld(c, pvt + 0x18u, 4) : 0u;
+    if (type_fn) {
+        c->r[ECX] = pitem;
+        if (call_guest(c, type_fn, 0, NULL) == 1u && !c->halt) {
+            uint32_t dummy = 0u;
+            c->r[ECX] = pitem;
+            call_guest(c, CH_PARAM_SET_INT, 1, &lvl);
+            if (!c->halt) {
+                c->r[ECX] = CH_APEXMOD_ADDR;
+                call_guest(c, CH_APEX_APPLY, 1, &dummy);
+            }
+        }
+    }
+    c->r[ECX] = saved_ecx;
+}
 static int ch_restart;
 static uint32_t apex_option_(Ctx *c) {
     uint32_t choice = ARG(0);
@@ -371,10 +406,42 @@ static uint32_t apex_option_(Ctx *c) {
     uint32_t amgr = ld(c, CH_APEXMOD + 0x10u, 4);
     if (!c->halt && ch_ptr_ok(c, amgr, 0x1d8u)) {
         uint32_t want = ld(c, CH_APEXMOD + 0x18u, 4), live = ld(c, amgr + 0x1d4u, 4);
+        // Off -> Medium/High from the main menu (C_Game +0x8c == 0, no world loaded): apply it now, no page reload.
+        uint32_t game = ld(c, CH_CGAME_PTR, 4);
+        if (!live && (want == 1u || want == 2u) && ch_ptr_ok(c, game, 0x90u) && ld(c, game + 0x8cu, 4) == 0u && ch_apex_scene(c)) {
+            ch_apex_set(c, want);
+            if (c->halt) return ret;
+            live = ld(c, amgr + 0x1d4u, 4);
+        }
         ch_restart = want != live;
         rn_log("chapter: Options APEX PhysX %u (live %u)%s", want, live, ch_restart ? ": applies at the next start" : "");
     }
     return ret;
+}
+static int ch_in_game(Ctx *c) { uint32_t g = ld(c, 0x01ab2838u, 4); return ch_ptr_ok(c, g, 0x90u) && ld(c, g + 0x8cu, 4) == 1u; }
+
+// The pause menu's own Feedback row. GameMenu ships a hidden row (btnConsoles, gui.sds: text "Consoles", menu.visibility 129 =
+// never, use -> screen.activate Consoles, a screen whose list nothing fills). menu_visibility_ below shows it as "Feedback";
+// here its use raises a byte the page reads (web/native_cheats.js, CAVE + 0x1c) and the pause menu stays open. Every other
+// screen goes to the engine's handler 0x8e1560 (slot 0x195e024, registered once at 0xef01d0).
+#define CH_SCREENACT_SLOT 0x0195e024u   // screen.activate instance vtable 0x195e020 slot +4
+#define CH_SCREENACT_ORIG 0x008e1560u   // screen.activate execute(event_msg), thiscall, ret 4
+#define CH_VAL_GET_ID     0x00865240u   // param val GetId(C_HashId*), thiscall, ret 4
+#define CH_FEEDBACK_FLAG  0x01d5c8acu
+static uint32_t screen_activate_(Ctx *c) {
+    uint32_t msg = ARG(0), this_ = c->r[ECX], esp = c->r[ESP], sp = (esp - 0x40u) & ~15u;
+    if (ch_ptr_ok(c, msg, 0x50u) && ch_ptr_ok(c, sp, 0x40u)) {
+        uint32_t out = sp, want = sp + 8u, str = sp + 0x10u;
+        for (uint32_t k = 0; k < 4; k++) st(c, sp + 4u * k, 0u, 4);
+        for (uint32_t k = 0; k < 9; k++) st(c, str + k, (uint8_t)"Consoles"[k], 1);
+        c->r[ESP] = sp;
+        c->r[ECX] = msg + 8u; call_guest(c, CH_VAL_GET_ID, 1, &out);
+        if (!c->halt) { c->r[ECX] = want; call_guest(c, CH_HASH_INIT, 1, &str); }
+        c->r[ESP] = esp; c->r[ECX] = this_;
+        if (c->halt) return 0;
+        if (ld(c, out, 4) == ld(c, want, 4) && ld(c, out + 4u, 4) == ld(c, want + 4u, 4)) { st(c, CH_FEEDBACK_FLAG, 1u, 1); return 1u; }
+    }
+    return call_guest(c, CH_SCREENACT_ORIG, 1, &msg);
 }
 static uint32_t menu_visibility_(Ctx *c) {
     uint32_t msg = ARG(0);
@@ -393,7 +460,21 @@ static uint32_t menu_visibility_(Ctx *c) {
             // fallback "DEBUG Load Chapter" in m_Text (+0x100). Text layout (0x1513da6..0x1513dbf) renders m_Text when
             // non-empty and only looks up m_TextId (+0x104) via 0x11ef920 when m_Text is empty. Clear m_Text via
             // SetText("") (0x863a70) and set NadpisLoadChapter's localized textid 59010008 ("Load Chapter") via 0x863b10.
-            if (!c->halt && ld(c, sp + 0x00u, 4) == 145u) {
+            // 145 is also the pause menu's CHEATS row, which keeps its own text.
+            uint32_t id = c->halt ? 0u : ld(c, sp + 0x00u, 4);
+            if (id == 129u && ch_in_game(c)) {
+                // Bound here and not at start: a save holds the host functions in the order they were first bound (host/dispatch.c),
+                // so a new one bound at start would make every older save unreadable.
+                if (ld(c, CH_SCREENACT_SLOT, 4) == CH_SCREENACT_ORIG) st(c, CH_SCREENACT_SLOT, host_addr_of("rn", "screen_activate"), 4);
+                uint32_t gargs[2] = {sp + 0x10u, msg}, str = sp + 0x30u, one = 1u;
+                call_guest(c, CH_GET_TARGET_WREF, 2, gargs);
+                for (uint32_t k = 0; k < 9; k++) st(c, str + k, (uint8_t)"Feedback"[k], 1);
+                if (!c->halt) { c->r[ECX] = sp + 0x10u; call_guest(c, CH_WREF_SETTEXT, 1, &str); }
+                if (!c->halt) { c->r[ECX] = sp + 0x10u; call_guest(c, 0x00846140u, 1, &one); }      // the two calls 0x9015e0 makes for a row it shows
+                if (!c->halt) { c->r[ECX] = sp + 0x10u; call_guest(c, 0x014faf30u, 1, &one); }
+                if (!c->halt) { c->r[ECX] = sp + 0x10u; call_guest(c, CH_WREF_DTOR, 0, NULL); }
+            }
+            if (id == 145u && !ch_in_game(c)) {
                 uint32_t gargs[2] = {sp + 0x10u, msg};
                 call_guest(c, CH_GET_TARGET_WREF, 2, gargs);
                 if (!c->halt) {
@@ -661,29 +742,7 @@ void rn_chapter_tick(Ctx *c) {
                 if (ld(c, CH_VIDSET_ADDR + 0x18u, 4) < 2u)  { uint32_t a = 2u;  c->r[ECX] = CH_VIDSET_ADDR; call_guest(c, CH_VIDSET_SHADOW, 1, &a); }
                 if (ld(c, CH_VIDSET_ADDR + 0x1cu, 4) < 2u)  { uint32_t a = 2u;  c->r[ECX] = CH_VIDSET_ADDR; call_guest(c, CH_VIDSET_GEOM, 1, &a); }
             }
-            uint32_t pname = ld(c, CH_APEX_PARAM_S, 4);
-            uint32_t map_vt = ld(c, gp + 4u, 4);
-            uint32_t find_fn = ch_ptr_ok(c, map_vt, 0x3cu) ? ld(c, map_vt + 0x38u, 4) : 0u;
-            if ((ch_menu_pending & CH_MENU_APEX) && !c->halt && pname && find_fn && was == 0u) {
-                c->r[ECX] = gp + 4u;
-                uint32_t pitem = call_guest(c, find_fn, 1, &pname);
-                if (!c->halt && ch_ptr_ok(c, pitem, 8u)) {
-                    uint32_t pvt = ld(c, pitem, 4);
-                    uint32_t type_fn = ch_ptr_ok(c, pvt, 0x1cu) ? ld(c, pvt + 0x18u, 4) : 0u;
-                    if (type_fn) {
-                        c->r[ECX] = pitem;
-                        if (call_guest(c, type_fn, 0, NULL) == 1u && !c->halt) {
-                            uint32_t lvl = 2u, dummy = 0u;
-                            c->r[ECX] = pitem;
-                            call_guest(c, CH_PARAM_SET_INT, 1, &lvl);
-                            if (!c->halt) {
-                                c->r[ECX] = CH_APEXMOD_ADDR;
-                                call_guest(c, CH_APEX_APPLY, 1, &dummy);
-                            }
-                        }
-                    }
-                }
-            }
+            if ((ch_menu_pending & CH_MENU_APEX) && !c->halt && was == 0u) ch_apex_set(c, ch_apex_def);
             c->r[ECX] = saved_ecx;
             rn_log("quality: MainMenu%s%s APEX %u -> %u (AF=%u AO=%u Shadow=%u Geom=%u mgrLvl=%u mgrOn=%u clothOn=%u)",
                    ch_menu_pending & CH_MENU_APEX ? " new-profile default" : "",
@@ -694,6 +753,13 @@ void rn_chapter_tick(Ctx *c) {
                    ld(c, amgr + 0x1d8u, 1), ld(c, amgr + 0xd0u, 1));
             ch_menu_pending = 0;
         }
+    }
+    // A language without its own voices always shows subtitles: the setter 0x49b760 asks the language (0x4f6b30, the audio_hash_value of
+    // its info) and turns them on. The game sets them at boot and from the options row, and not when the language changes: do it then.
+    if (!c->halt && rn_language_changed()) {
+        uint32_t ecx = c->r[ECX], o = call_guest(c, 0x44d320u, 0, NULL), off = ch_ptr_ok(c, o, 0x1762u) && !ld(c, o + 0x1761u, 1);
+        if (!c->halt) call_guest(c, 0x847a20u, 1, &off);
+        c->r[ECX] = ecx;
     }
     if (!ch_auto_armed && !want_jump) { in_tick = 0; return; }
     if (!ch_ptr_ok(c, cg, 0x98u) || !ch_ptr_ok(c, runner, 0x24u)) { in_tick = 0; return; }
@@ -824,9 +890,8 @@ void rn_chapter_install(Ctx *c) {
         rn_log("chapter: hooked menu.mission.filllist (0x%08x) + menu.visibility (0x%08x) + menu_bind_kb (%d/7)",
                CH_FILLLIST_SLOT, CH_MENUVIS_SLOT, kb_n);
     }
-    const char *fm = getenv("RN_FRESH_MAX_QUALITY"), *ad = getenv("RN_APEX_DEFAULT");
-    if (fm && fm[0] && fm[0] != '0') ch_menu_pending |= CH_MENU_VIDEO | CH_MENU_APEX;
-    if (ad && ad[0] == '2') ch_menu_pending |= CH_MENU_APEX;
+    const char *ad = getenv("RN_APEX_DEFAULT");
+    if (ad && (ad[0] == '1' || ad[0] == '2') && !ad[1]) { ch_apex_def = (uint32_t)(ad[0] - '0'); ch_menu_pending |= CH_MENU_APEX; }
     const char *vd = getenv("RN_VIDEO_DEFAULT");
     if (vd && sscanf(vd, "%u,%u,%u,%u", &ch_vid_def[0], &ch_vid_def[1], &ch_vid_def[2], &ch_vid_def[3]) == 4 &&
         ch_vid_def[0] <= 16 && ch_vid_def[1] <= 1 && ch_vid_def[2] <= 2 && ch_vid_def[3] <= 2)

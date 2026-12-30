@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <math.h>
 #include <emscripten/threading.h>
+#include "deadline.h"
 #endif
 
 #define MAXF 512
@@ -146,7 +147,15 @@ static int game_rel(const char *gpath, char *rel, size_t n) {
 // cache), 'text' = the body as a string. range 'bytes=off-..': a 206 may be short, a 200 is cut at off and must hold all of
 // into. exact: a 200 that fits into. Returns the bytes copied (text: the string, or null), -1 a network error, -2 a wrong
 // status or size; Module.rnGetSt is the HTTP status.
-EM_JS(void, web_files, (const char *opfs, const char *saves_url, int zcap), {
+// Languages (host/language.inc; tools/language.py and tools/lang/hollow.py make them). The game chooses by itself: 0x503750 lists
+// /sds_* and reads each folder's info, 0x4c1d70 asks ISteamApps::GetCurrentGameLanguage (0x44df80, answered in host/mafia.c) and
+// takes the folder whose info has that <language> item; the options menu changes it. So every language that has
+// pc/sds_<lang>/info is listed. What such a folder does not have is the shared skeleton's file (pc/sds_hollow: the English
+// archives without their sound), else the English one: Module.rnFind, at lookup, so no worker carries 7 x 667 more names.
+// pc/sds_<lang>/{lines,voices} are shown as pc/lang/<lang>.{lines,voices}, the skeleton's own voices as pc/lang/en.voices.
+// sds_en/city/*.sds are byte for byte pc/sds/city/*.sds (43 MB): one copy serves both.
+// RN_LANG=hollow puts sds_en itself over the skeleton.
+EM_JS(void, web_files, (const char *opfs, const char *saves_url, int zcap, const char *lang), {
     if (!Module.rnGet) Module.rnGet = (url, range, off, into, exact) => {
         var text = into === 'text', n = -1, st = 0;
         var fit = (len, from) => st === 200 && text ? len : st !== 200 && st !== 206 ? -2 : exact && (st !== 200 || len > into.length) ? -2
@@ -168,7 +177,9 @@ EM_JS(void, web_files, (const char *opfs, const char *saves_url, int zcap), {
         }
         try {
             var x = new XMLHttpRequest();
-            x.open('GET', url, false);
+            // A pthread can start from a blob, which has an origin but no base for root-relative paths.
+            var requestUrl = url.startsWith('/') ? new URL(url, globalThis.location.origin).href : url;
+            x.open('GET', requestUrl, false);
             if (!text) x.responseType = 'arraybuffer';
             else try { x.timeout = 15000; } catch (e) {}   // a sync request in a worker honours it; a document's throws (then none)
             if (range) x.setRequestHeader('Range', range);
@@ -213,9 +224,36 @@ EM_JS(void, web_files, (const char *opfs, const char *saves_url, int zcap), {
         if (!m) dirEnts.set(d, m = new Map());
         if (sz >= 0 || !m.has(name)) m.set(name, sz);
     };
-    for (const [p, n] of Module.rnFiles.game) {
+    lang >>>= 0;
+    var all = [], own = [], langs = new Set(), skel = new Map();
+    // r: where the bytes are, when not at p (web/io.js, light preset: lean/<p>, tools/lean/lean.py). It is part of the name a handle keeps, so
+    // a restored session goes on reading the file it began.
+    for (const [p, n, x3] of Module.rnFiles.game) {
+        const r = u ? '' : x3;                  // in RN_FILES (web/opfs.js) the third is a blob: URL, taken above
+        var m = /^(.*[/])?sds_([a-z]+)[/](.*)$/.exec(p.toLowerCase()), c = m ? m[2] : 'en', x = m && m[1] === 'pc/' ? m[3] : "";
+        if (c === 'en') all.push([p, r || p, n]);
+        else if (c === 'hollow') { if (x === 'voices') all.push(['pc/lang/en.voices', p, n]); else skel.set(x, [r || p, n]); }
+        else if (x === 'lines' || x === 'voices') all.push(['pc/lang/' + c + '.' + x, p, n]);
+        else { own.push([p, r || p, n, c]); if (x === 'info') langs.add(c); }
+    }
+    for (const e of own) if (langs.has(e[3])) all.push(e);
+    if (lang && UTF8ToString(lang) === 'hollow') langs.add('en');
+    var english = key => { var m = /^pc[/]sds_([a-z]+)([/].*)?$/.exec(key); return m && langs.has(m[1]) ? m : null; };
+    Module.rnFind = key => {
+        var m = english(key), e = files.get(key);
+        if (!m || !m[2] || (e && m[1] !== 'en')) return e;
+        return skel.get(m[2].slice(1)) || (m[2].startsWith('/city/') && files.get('pc/sds' + m[2])) || files.get('pc/sds_en' + m[2]);
+    };
+    Module.rnDir = key => {                                     // name -> size (-1 a directory), or undefined
+        var m = english(key), d = dirEnts.get(key), e = m && dirEnts.get('pc/sds_en' + (m[2] || ""));
+        if (!e) return d;
+        var out = new Map();
+        for (const src of [e, d || []]) for (const [name, n] of src) out.set(name, n < 0 ? n : Module.rnFind(key + '/' + name.toLowerCase())[1]);
+        return out;
+    };
+    for (const [p, real, n] of all) {
         var low = p.toLowerCase();
-        files.set(low, [p, n]);
+        files.set(low, [real, n]);
         var parts = low.split('/'), orig = p.split('/');
         for (var k = 0; k < parts.length; k++) {
             var parent = k ? parts.slice(0, k).join('/') : "";
@@ -233,13 +271,13 @@ EM_JS(void, web_files, (const char *opfs, const char *saves_url, int zcap), {
 EM_JS_DEPS(web_files_deps, "$stringToNewUTF8,malloc,free");
 // Every guest thread runs in its own worker with its own Module: each loads the index on its first use.
 // zcap: gzip pieces each worker keeps (web_read): interleaved x_data.ras / .ldb reads thrashed a cache of 4.
-void files_load(void) { web_files(getenv("RN_FILES"), getenv("RN_SAVES"), (flag_on("RN_LOWMEM") || flag_on("RN_COMPACT")) ? 8 : 24); }
+void files_load(void) { web_files(getenv("RN_FILES"), getenv("RN_SAVES"), flag_on("RN_LOWMEM") ? 8 : 24, getenv("RN_LANG")); }
 // Index of game/: lower-case path -> [real path, size]; directories too.
 EM_JS(double, web_lookup, (const char *rel, char *real, int realsz), {
     rel >>>= 0; real >>>= 0;
     var key = UTF8ToString(rel).toLowerCase();
-    var e = Module.rnIndex.files.get(key);
-    if (!e) return Module.rnIndex.dirs.has(key) || key === "" ? -2 : -1;
+    var e = Module.rnFind(key);
+    if (!e) return key === "" || Module.rnDir(key) ? -2 : -1;
     stringToUTF8(e[0], real, realsz);
     return e[1];
 });
@@ -261,7 +299,7 @@ EM_JS(int, web_save_index, (char *out, int outsz), {
 EM_JS(int, web_list, (const char *rel, char *out, int outsz), {
     rel >>>= 0; out >>>= 0;
     var dir = UTF8ToString(rel).toLowerCase();
-    var seen = Module.rnIndex.dirEnts.get(dir);
+    var seen = Module.rnDir(dir);
     if (!seen) { HEAPU8[out] = 0; return 0; }
     var s = "";
     for (const [name, n] of seen) s += name + '\t' + n + '\n';
@@ -623,6 +661,26 @@ EMSCRIPTEN_KEEPALIVE int rn_io_get(const char *url, const char *range, int text,
     return r;
 }
 
+// A read nobody waits on: posted to web/io.js, its slot returned (-1: none free, or a file only web_read can serve). web_async_got:
+// 0 while it runs (the worker writes into dst until then), else 1, the slot freed and *got its bytes (negative: failed).
+int web_async_read(const char *real, uint64_t off, uint8_t *dst, uint32_t n) {
+    char url[1024];
+    IoReq *q = rn_io_on() && web_plain_url(real, url, sizeof url) ? io_slot() : NULL;
+    if (!q) return -1;
+    q->nblk = 0; q->text = 0; q->dst = dst; q->cap = (int32_t)n;
+    snprintf(q->url, sizeof q->url, "%s", url);
+    snprintf(q->range, sizeof q->range, "bytes=%llu-%llu", (unsigned long long)off, (unsigned long long)(off + n - 1));
+    io_post(q);
+    return (int)(q - io_req);
+}
+int web_async_got(int slot, int *got) {
+    IoReq *q = &io_req[slot];
+    if (atomic_load(&q->state) != IO_DONE) return 0;
+    *got = q->result;
+    atomic_store(&q->state, IO_FREE);
+    return 1;
+}
+
 extern int rn_feel_gm_init_on(void);
 extern uint64_t rn_feel_now_ns(void);
 extern void rn_feel_gm_reacq(uint32_t k, uint64_t *wait_ns_out, uint32_t *blk_k_out);
@@ -659,17 +717,20 @@ static int timed_read(const char *real, uint64_t at, uint8_t *dst, uint32_t n) {
     double t0_ms = emscripten_get_now();
     uint64_t f0 = feel_io_on() ? rn_feel_now_ns() : 0;
     int wcls = sds_class(real);
-    gil_release();
+    int held = !rn_par || rn_hl_held;
+    if (held) gil_release();
     world_io_wait_enter_named(wcls, real);
     int r = web_read(real, (double)at, dst, (int)n);
     world_io_wait_leave(wcls);
     double dt_ms = emscripten_get_now() - t0_ms;
-    if (f0) {
-        uint64_t f1 = rn_feel_now_ns(), wns = 0; uint32_t blk = 0;
-        rn_feel_gm_reacq(0, &wns, &blk);
-        rn_feel_gm_add_exclude(f1 > f0 ? (f1 - f0) : 0, wns);
-    } else {
-        gil_acquire();
+    if (held) {
+        if (f0) {
+            uint64_t f1 = rn_feel_now_ns(), wns = 0; uint32_t blk = 0;
+            rn_feel_gm_reacq(0, &wns, &blk);
+            rn_feel_gm_add_exclude(f1 > f0 ? (f1 - f0) : 0, wns);
+        } else {
+            gil_acquire();
+        }
     }
     if (filelog()) { static int k; if (k++ < 40000) rn_log("fetch %s off %llu n %u -> %d %.1f ms", real, (unsigned long long)at, n, r, dt_ms); }
     rn_telem.read_ms += dt_ms;
@@ -756,15 +817,10 @@ static void world_io_ages(double *age, double now_ms) {
 // is still downloading, so physics and spawning cannot outrun it and PhysX sees no dt spike. Which archives hold it, from
 // when and for how long: host/sds_class.h. Entity streams (cars/, hchar/, script/, traffic/, ...) never do.
 void rn_io_sync_world_present(int in_gameplay) {
-    static int disabled = -1, was_in;
+    static int was_in;
     if (!in_gameplay) { was_in = 0; return; }
     double t0_ms = emscripten_get_now();
     if (!was_in) { was_in = 1; atomic_store(&spawn_epoch_us, (uint64_t)(t0_ms * 1000.0)); }   // gameplay (re)starts: a spawn
-    if (__builtin_expect(disabled < 0, 0)) {
-        const char *e = getenv("RN_NO_IOSYNC");
-        disabled = (e && !strcmp(e, "1")) ? 1 : 0;
-    }
-    if (__builtin_expect(disabled, 0)) return;
     if (__builtin_expect(atomic_load_explicit(&world_io_waiting[SDS_CRITICAL], memory_order_acquire) <= 0 &&
                          atomic_load_explicit(&world_io_waiting[SDS_DISTRICT], memory_order_acquire) <= 0, 1)) return;
     double age[SDS_CLASSES], epoch_ms = (double)atomic_load(&spawn_epoch_us) / 1000.0;
@@ -781,7 +837,7 @@ void rn_io_sync_world_present(int in_gameplay) {
         int c = age[SDS_CRITICAL] >= SDS_HOLD_MS ? SDS_CRITICAL : SDS_DISTRICT;
         int32_t w = atomic_load_explicit(&world_io_waiting[c], memory_order_acquire);
         if (w <= 0) continue;
-        emscripten_futex_wait((void *)&world_io_waiting[c], w, rem < 50.0 ? rem : 50.0);
+        host_wait_change((void *)&world_io_waiting[c], w, rem < 50.0 ? rem : 50.0);
     }
     win32_io_freeze_end();
     double held = emscripten_get_now() - t0_ms;
@@ -793,10 +849,26 @@ void rn_io_sync_world_present(int in_gameplay) {
 // Start 2 MiB alongside the track table and audio, then keep one 4 MiB run ahead:
 // fmv1004 consumes 2 MiB in as little as 267 ms, barely one WAN round trip.
 enum { VIDEO_FIRST = 8, VIDEO_MAX = 16 };
+// The first block alone (the picture starts as soon as it is here), the rest of the first 2 MiB beside it.
 void web_video_start(const char *real, uint64_t end) {
     pthread_mutex_lock(&blk_mu);
-    run_start(real, end, path_key(real), 0, VIDEO_FIRST, 0, 0);
+    run_start(real, end, path_key(real), 0, 1, -1, 0);
+    run_start(real, end, path_key(real), 1, VIDEO_FIRST - 1, 0, 0);
     pthread_mutex_unlock(&blk_mu);
+}
+// 1 if a decoder read of n bytes at off would not wait. A block nobody asked for yet is asked for here.
+int web_video_have(const char *real, uint64_t end, uint64_t off, uint32_t n) {
+    static _Thread_local int indexed;
+    if (!indexed) { files_load(); indexed = 1; }
+    uint64_t key = path_key(real);
+    int have = 1;
+    pthread_mutex_lock(&blk_mu);
+    for (uint64_t b = off / BLOCK; b <= (off + n - 1) / BLOCK; b++) {
+        Block *c = block_find(key, b);
+        if (c ? c->st == BLK_LOADING : run_start(real, end, key, b, VIDEO_FIRST, 0, 0) != NULL) have = 0;
+    }
+    pthread_mutex_unlock(&blk_mu);
+    return have;
 }
 
 // blk_mu held, on entry and return. The block b of the file, loaded; NULL if it could not be (the caller reads directly).
@@ -818,17 +890,20 @@ static Block *block_get(const char *real, uint64_t size, uint64_t b, int video) 
     while (c && c->st == BLK_LOADING) {
         double t0_ms = emscripten_get_now();
         uint64_t f0 = feel_io_on() ? rn_feel_now_ns() : 0;
+        int held = !rn_par || rn_hl_held;
         pthread_mutex_unlock(&blk_mu);
-        gil_release();
+        if (held) gil_release();
         world_io_wait_enter_named(wcls, real);
         emscripten_futex_wait(&c->st, BLK_LOADING, INFINITY);
         world_io_wait_leave(wcls);
-        if (f0) {
-            uint64_t f1 = rn_feel_now_ns(), wns = 0; uint32_t blk = 0;
-            rn_feel_gm_reacq(0, &wns, &blk);
-            rn_feel_gm_add_exclude(f1 > f0 ? (f1 - f0) : 0, wns);
-        } else {
-            gil_acquire();
+        if (held) {
+            if (f0) {
+                uint64_t f1 = rn_feel_now_ns(), wns = 0; uint32_t blk = 0;
+                rn_feel_gm_reacq(0, &wns, &blk);
+                rn_feel_gm_add_exclude(f1 > f0 ? (f1 - f0) : 0, wns);
+            } else {
+                gil_acquire();
+            }
         }
         pthread_mutex_lock(&blk_mu);
         rn_telem.read_ms += emscripten_get_now() - t0_ms;
@@ -853,12 +928,14 @@ static Block *block_get(const char *real, uint64_t size, uint64_t b, int video) 
 // on a WAN each costs a full round trip before the next one is even asked for (21 files, 38 MB for Chapter 1). The first of
 // them tells us the chapter, so every sibling is handed to web/io.js at once (a request with text == 2: no waiter, url holds
 // "url\tsize\n" lines): it fetches them 8 at a time over HTTP/2 and answers the loader's own reads from what it holds.
-EM_JS(int, web_chapter_siblings, (const char *real, int ch, char *out, int outsz), {
-    real >>>= 0; out >>>= 0;
+EM_JS(int, web_chapter_siblings, (const char *real, const char *lang, int ch, char *out, int outsz), {
+    real >>>= 0; out >>>= 0; lang >>>= 0;
+    var mine = 'pc/sds_' + UTF8ToString(lang) + '/';                // the archives of the language in use, not the English ones
     var self = UTF8ToString(real), pre = 'm' + (ch < 10 ? '0' : "") + ch, s = "", ok = new Set(['script', 'script_sounds', 'missionscript']);
-    for (const [low, e] of Module.rnIndex.files) {
+    for (var [low, e] of Module.rnIndex.files) {
         var q = low.split('/');
         if (q.length !== 4 || q[0] !== 'pc' || (q[1] !== 'sds' && q[1] !== 'sds_en') || !ok.has(q[2]) || !q[3].startsWith(pre) || !q[3].endsWith('.sds')) continue;
+        if (q[1] === 'sds_en') e = Module.rnFind(mine + q[2] + '/' + q[3]) || e;
         var r = 'game/' + e[0];
         if (r === self || Module.rnUrls.get(r) || Module.rnZ.files[r]) continue;      // not a plain URL io.js could fetch
         var line = '/' + r.split('/').map(encodeURIComponent).join('/') + '\t' + e[1] + '\n';
@@ -868,6 +945,7 @@ EM_JS(int, web_chapter_siblings, (const char *real, int ch, char *out, int outsz
     stringToUTF8(s, out, outsz);
     return s.length;
 });
+const char *rn_language_code(void);         // host/language.inc
 static void web_sds_opened(const char *real) {
     size_t n = strlen(real), dl;
     if (n < 4 || strcasecmp(real + n - 4, ".sds")) return;
@@ -886,7 +964,7 @@ static void web_sds_opened(const char *real) {
     static char list[4096];
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&mu);
-    int len = web_chapter_siblings(real, ch, list, sizeof list);
+    int len = web_chapter_siblings(real, rn_language_code(), ch, list, sizeof list);
     for (int at = 0, post = 0; at < len && post < 6; post++) {      // chunks of whole lines that fit one request's url
         int end = at, k = at;
         while (k < len) {
@@ -943,6 +1021,31 @@ int64_t web_cached_read(const char *real, uint64_t size, uint64_t off, uint8_t *
     return done;
 }
 #endif
+// 1: gf_read of these bytes would not wait. 0: they are on their way (whole blocks, so what lies next to them comes too); ask again.
+int gf_ready(int id, uint64_t off, uint32_t n) {
+#ifdef __EMSCRIPTEN__
+    static _Thread_local int indexed;
+    char real[512];
+    uint64_t size = files[id].size;
+    snprintf(real, sizeof real, "%s", files[id].real);
+    if (!rn_io_on() || !n || off + n > size) return 1;
+    if (!indexed) { files_load(); indexed = 1; }
+    uint64_t key = path_key(real);
+    int have = 1;
+    pthread_mutex_lock(&blk_mu);
+    for (uint64_t b = off / BLOCK; b <= (off + n - 1) / BLOCK; b++) {
+        Block *c = block_find(key, b);
+        if (!c) run_start(real, size, key, b, 1, 0, 0);
+        if (!c || c->st == BLK_LOADING) have = 0;
+    }
+    pthread_mutex_unlock(&blk_mu);
+    return have;
+#else
+    (void)id; (void)off; (void)n;
+    return 1;
+#endif
+}
+
 int64_t gf_read(int id, uint64_t off, uint8_t *dst, uint32_t n) {
     GFile *g = &files[id];
     if (filelog()) { static int k; if (k++ < 40000) rn_log("fread %s off %llu n %u", g->real, (unsigned long long)off, n); }

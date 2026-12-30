@@ -62,6 +62,16 @@ typedef struct {
     // duplicates in `dups` and, closed while some are open, stays alive with `closed` set until the last one closes.
     uint32_t same, dups;
     int closed;
+    // Per-handle lock-free sync state (H_EVENT / H_SEMAPHORE under rn_par):
+    // sync_state: H_EVENT -> 0 or 1; H_SEMAPHORE -> current count (0..owner); 0xffffffffu while closing.
+    // sync_waiters: active single-handle futex waiters (counted for PulseEvent and drained on CloseHandle).
+    // gm_waiters: active gm-path waiters (WaitForMultipleObjects / park_wanted / RN_THREADLOG).
+    // sync_gen / sync_closing: dead-waiter wake and ABA prevention on CloseHandle.
+    _Atomic uint32_t sync_state;
+    _Atomic uint32_t sync_waiters;
+    _Atomic uint32_t gm_waiters;
+    _Atomic uint32_t sync_gen;
+    _Atomic uint32_t sync_closing;
 } Handle;
 uint32_t new_handle(int kind);
 uint32_t dup_handle(uint32_t h);                                // a new handle value for h's object (host/win32.c)
@@ -76,9 +86,11 @@ const Api *find_api(const char *dll, const char *name);
 uint32_t call_guest(Ctx *c, uint32_t fn, int n, const uint32_t *args);
 uint32_t call_guest_cdecl(Ctx *c, uint32_t fn, int n, const uint32_t *args);
 uint32_t call_guest_thread(Ctx *c, uint32_t fn, int n, const uint32_t *args);   // thread procs: stdcall or cdecl return
+void rn_card_install(Ctx *c);                                  // host/lua_host.inc: title card over the load, after the images are mapped
 void rn_chapter_install(Ctx *c);                               // host/chapter.inc: RN_CHAPTER, after the images are mapped
 void rn_chapter_tick(Ctx *c);                                  // host/chapter.inc: zero-click auto-start & in-game jump (main thread)
 void rn_lua_tick(Ctx *c);                                      // host/lua_host.inc: live Lua chunks in the engine VM (main thread)
+void rn_scene_tick(Ctx *c);                                    // host/scene.inc: the page's "Skip" button
 void reg_flush(void);                                         // host/win32.c: the registry file, if a value changed
 uint32_t host_addr_of(const char *dll, const char *name);     // HOST_BASE address, registering if needed
 void rn_halt(Ctx *c, const char *fmt, ...);
@@ -99,6 +111,7 @@ extern uint64_t rn_level_read_us;
 uint32_t virtual_reserve(Ctx *c, uint32_t size);
 void virtual_free(uint32_t base);
 void dispatch_thread_exit(uint32_t tid);
+void dispatch_set_in(uint32_t in_val);
 void rn_alloc_mag_thread_exit(void);
 void rn_alloc_mag_drain_all(Ctx *c, uint32_t (*guest_cdecl)(Ctx *, uint32_t, int, const uint32_t *));
 void files_stats(uint32_t *live, uint32_t *peak);
@@ -118,6 +131,7 @@ extern __thread int d3d9_depth;
 extern _Atomic int d3d9_recording_flag;
 extern _Atomic int d3d9_has_ps;
 void host_park_us(uint32_t us);                          // timeout-only park (futex on wasm workers, nanosleep native)
+int host_nap(uint32_t us);                               // the same to save power: skipped while the system timer is coarse (0)
 void gil_poll_yield(void);
 void gil_slice(void);                                          // preempt at an API call after a quantum
 // host/threads.c: WaitForMultipleObjects on the n handles at guest arr, any or all of them; msg (or NULL) is

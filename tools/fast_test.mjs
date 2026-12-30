@@ -21,7 +21,7 @@ import { createServer } from 'node:net';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { requireTarget, webDirFor, provenance, assertServedIsBuild, provLine } from './lib/provenance.mjs';
-import { M2, loadPlaywright, chromeOpts } from './m2env.mjs';   // this machine's folders and browser (tools/m2env.py)
+import { M2, loadPlaywright, chromeOpts, onSignalCleanup } from './m2env.mjs';   // this machine's folders and browser (tools/m2env.py)
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '..');
@@ -256,6 +256,7 @@ async function main() {
       '--web-dir', resolve(opts.webDir),
       '--save-dir', saveDir,
       '--port', String(port),
+      '--parent-pid', String(process.pid),
     ];
     if (physxDir) srvArgs.push('--physx-dir', physxDir);
     if (moviesDir) srvArgs.push('--movies-dir', moviesDir);
@@ -273,7 +274,9 @@ async function main() {
   const defaultFailRe = /^(RELOAD |STOP |Stopped •|pageerror)|RuntimeError|WebAssembly\.RuntimeError|WASM abort/i;
   const failRegexes = opts.defaultFail ? [defaultFailRe, ...opts.failOn] : [...opts.failOn];
 
-  process.on('exit', () => { try { serverProc?.kill('SIGTERM'); } catch {} });
+  const stopServer = () => { try { serverProc?.kill('SIGTERM'); } catch {} };
+  process.on('exit', stopServer);
+  onSignalCleanup(stopServer);
   const prov = await provenance({ build: opts.build, baseUrl, targetUrl, webDir: opts.url ? null : opts.webDir, root: ROOT });
   assertServedIsBuild(prov);
   writeFileSync(resolve(outDir, 'provenance.json'), JSON.stringify(prov, null, 2) + '\n');

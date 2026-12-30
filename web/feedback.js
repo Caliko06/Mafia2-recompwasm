@@ -33,8 +33,9 @@
   font:italic 14px/1 var(--serif,Georgia,serif); letter-spacing:.04em; color:#ece3d0; background:rgba(8,6,5,.62); border:1px solid rgba(236,227,208,.22); opacity:.7; transition:opacity 160ms ease-out, transform 120ms ease-out }
 #fbBtn:hover, #fbBtn:focus-visible { opacity:1; border-color:#ece3d0; outline:none }
 #fbBtn:active, #fb button:active { transform:scale(.97) }
-html.fb-locked #fbBtn, #book.open ~ #fbBtn, body.nohud #fbBtn, body:has(#touch .guns.on) #fbBtn { display:none }
-@media (pointer: coarse) { #fbBtn { left:calc(140px + env(safe-area-inset-left)); height:44px; border-radius:22px } }   /* beside #touchBook */
+html.rn-quiet #fbBtn, html.rn-quiet #cheatsBtn { opacity:0; visibility:hidden; pointer-events:none; transition:opacity 280ms ease-out, visibility 0s 280ms }
+html.fb-locked #fbBtn, #book.open ~ #fbBtn, body.nohud #fbBtn { display:none }
+@media (pointer: coarse) { #fbBtn { left:calc(140px + env(safe-area-inset-left)); height:44px; border-radius:22px } }
 #fb { position:fixed; inset:0; z-index:61; display:grid; place-items:center; padding:16px; box-sizing:border-box; background:rgba(0,0,0,.76); color:#ece3d0; font-family:var(--serif,Georgia,serif); -webkit-user-select:text; user-select:text }
 #fb form { position:relative; width:min(440px,100%); max-height:100%; overflow:auto; box-sizing:border-box; display:grid; gap:14px; padding:20px 22px; background:linear-gradient(180deg,#141216,#0b0a0d); border:1px solid rgba(236,227,208,.18); border-top:2px solid #b4463a; box-shadow:0 24px 64px rgba(0,0,0,.85) }
 #fb h2 { margin:0; font-weight:400; font-size:20px; letter-spacing:.14em; text-transform:uppercase }
@@ -147,6 +148,12 @@ html.fb-locked #fbBtn, #book.open ~ #fbBtn, body.nohud #fbBtn, body:has(#touch .
     document.addEventListener('webkitpointerlockchange', sync);
     sync();
   }
+  // The screen belongs to the game (OWNER 2026-12-29): the two buttons on it leave for good 20 s after the first picture. From then on both live in
+  // the pause menu, as rows of the game's own (host/chapter.inc, web/native_cheats.js), and F1 still opens the book.
+  const quiet = setInterval(() => {
+    if (document.documentElement.classList.contains('booting') || !(globalThis.RN_PACE?.n > 0)) return;
+    clearInterval(quiet); setTimeout(() => document.documentElement.classList.add('rn-quiet'), 20000);
+  }, 1000);
   if (document.readyState === 'loading') addEventListener('DOMContentLoaded', mount);
   else mount();
 

@@ -28,9 +28,9 @@ static uint32_t lua_machine(Ctx *c, int index) {
     return 0;
 }
 
-// Runs `src` in script machine `index`; copies the result (or error) into out. Returns 0 ok, 1 Lua error, 2 no VM yet.
-static int lua_exec(Ctx *c, int index, const char *src, char *out, size_t cap) {
-    uint32_t m = lua_machine(c, index), L = m ? ld(c, m + 0x50u, 4) : 0, n = (uint32_t)strlen(src);
+// Runs `src` in script machine `m`; copies the result (or error) into out. Returns 0 ok, 1 Lua error, 2 no VM yet.
+static int lua_exec(Ctx *c, uint32_t m, const char *src, char *out, size_t cap) {
+    uint32_t L = m ? ld(c, m + 0x50u, 4) : 0, n = (uint32_t)strlen(src);
     out[0] = 0;
     if (!ch_ptr_ok(c, L, 0x40u)) return 2;
     uint32_t buf = guest_alloc(n + 16u);
@@ -59,7 +59,33 @@ static int lua_exec(Ctx *c, int index, const char *src, char *out, size_t cap) {
     return rc != 0;
 }
 
+// Guest calls from the page, run where the Lua chunks run (main thread, no script on the stack). The page writes up to CALLS
+// entries to rn_call_buf(), calls rn_call_run(n) and reads each eax once rn_call_done() reaches the number that returned.
+// Either convention works (callee pops or not). An address that is not lifted code stops the game, so pass only checked ones.
+#define CALLS 64u
+#define CALL_ARGS 8u
+typedef struct { uint32_t fn, ecx, n, eax, arg[CALL_ARGS]; } PageCall;
+static PageCall page_call[CALLS];
+static uint32_t call_n, call_seq, call_done;
+
+static void call_tick(Ctx *c) {
+    uint32_t seq = __atomic_load_n(&call_seq, __ATOMIC_ACQUIRE);
+    static int in_tick;
+    if (__builtin_expect(seq == call_done, 1) || c->halt || in_tick) return;
+    in_tick = 1;
+    uint32_t saved_ecx = c->r[ECX];
+    for (uint32_t i = 0; i < call_n && !c->halt; i++) {
+        PageCall *p = &page_call[i];
+        c->r[ECX] = p->ecx;
+        p->eax = p->n <= CALL_ARGS ? call_guest_thread(c, p->fn, (int)p->n, p->arg) : 0;
+    }
+    c->r[ECX] = saved_ecx;
+    in_tick = 0;
+    __atomic_store_n(&call_done, seq, __ATOMIC_RELEASE);
+}
+
 void rn_lua_tick(Ctx *c) {
+    call_tick(c);
     uint32_t seq = __atomic_load_n(&lua_seq, __ATOMIC_ACQUIRE);
     if (__builtin_expect(seq == lua_done, 1) || c->halt) return;
     static int in_tick;
@@ -67,11 +93,70 @@ void rn_lua_tick(Ctx *c) {
     in_tick = 1;
     int index = 0;
     const char *s = lua_src;
-    if (s[0] == '@' && s[1] >= '0' && s[1] <= '9' && s[2] == ' ') { index = s[1] - '0'; s += 3; }   // "@1 chunk": VM 1
-    lua_err = (uint32_t)lua_exec(c, index, s, lua_out, sizeof lua_out);
+    if (s[0] == '@' && s[1] >= '0' && s[1] <= '9') {                       // "@1 chunk": VM 1; "@12 chunk": VM 12 (the engine makes 13)
+        const char *p = s + 1;
+        while (*p >= '0' && *p <= '9' && p < s + 3) index = index * 10 + (*p++ - '0');
+        if (*p == ' ') s = p + 1; else index = 0;
+    }
+    lua_err = (uint32_t)lua_exec(c, lua_machine(c, index), s, lua_out, sizeof lua_out);
     if (lua_err) rn_log("lua: %s: %.300s", lua_err == 2 ? "no script VM yet" : "error", lua_out);
     in_tick = 0;
     __atomic_store_n(&lua_done, seq, __ATOMIC_RELEASE);
+}
+
+// The chapter's title card ("Chapter 2 / HOME SWEET HOME", 10 s) plays while the chapter's archives load, not after them. The mission's script asks for
+// the load (game.sds:ActivateStreamMapLine), waits for its end on a black screen, and only then asks for the card (game.gui:ShowMissionIntroScreen),
+// during which nothing is read. The game's own Chapter 5 asks for both in one step (M05MainScript.lua, fmv_0501_load); here the load named in `cards` does
+// the same, and the wait is the longer of the two. cards: load line -> the card's three texts, from the decompiled scripts (tools/game_scripts.sh).
+// Where: every script file enters a VM through one of three loaders of C_ScriptMachine (vtable 0x190cc68; each is luaL_loadbuffer + lua_pcall of the
+// file's body, thiscall, 4 args: name, bytes, length, mode): +0xa4 0x17f4970, +0xb0 0x17f4840, +0xc8 0x17f4aa0. A script's functions exist only after its
+// loader ran, so stand-ins put in before the loader calls the engine are always there first. No state is kept here: the VM itself says whether it has
+// them, so a VM the engine makes again gets them again. RN_CARD=0 (?card=0) leaves the slots alone.
+static const char card_src[] =
+"local g,s=game and game.gui,game and game.sds if not g or not s then return 'not yet' end "
+"local function methods(t,n,seen) if type(t)~='table' or seen[t] then return end seen[t]=true local c=rawget(t,'__cindex') "
+" if type(c)=='table' and type(rawget(c,n))=='function' then return c end local p=rawget(t,'__parent') if type(p)=='table' then "
+" local r=methods(p,n,seen) if r then return r end for _,x in pairs(p) do r=methods(x,n,seen) if r then return r end end end end "
+"local cs,cg=methods(getmetatable(s),'ActivateStreamMapLine',{}),methods(getmetatable(g),'ShowMissionIntroScreen',{}) if not cs or not cg then return 'no methods' end "
+"local load,show,cards=rawget(cs,'ActivateStreamMapLine'),rawget(cg,'ShowMissionIntroScreen'),{['02_intro_data_load']={'0056000201','0056000202','0056000203'}} "
+"rnCard={shown={},early=0,saved=0} "
+"rawset(cs,'ActivateStreamMapLine',function(self,line,...) local r=load(self,line,...) local k=cards[line] if not k then return r end "
+" local ok,both=pcall(function() return AND(r,show(game.gui,k[1],k[2],k[3])) end) if not ok then rnCard.err=tostring(both) return r end "
+" rnCard.shown[k[1]]=true rnCard.early=rnCard.early+1 return both end) "
+"rawset(cg,'ShowMissionIntroScreen',function(self,a,...) if rnCard.shown[a] then rnCard.shown[a]=nil rnCard.saved=rnCard.saved+1 "
+" return game.delayed:CreateDelayedSynchroObject(1) end return show(self,a,...) end) return 'ok'";
+static const struct { uint32_t slot, fn; } card_at[3] = {{0x0190cd0cu, 0x017f4970u}, {0x0190cd18u, 0x017f4840u}, {0x0190cd30u, 0x017f4aa0u}};
+
+static int card_on;             // a snapshot carries the hooked slots, not this
+
+static uint32_t card_load(Ctx *c, int k) {
+    uint32_t m = c->r[ECX], a[4] = {ARG(0), ARG(1), ARG(2), ARG(3)};
+    char out[96], name[96];
+    if (card_on && ch_ptr_ok(c, m, 0x198u) && ld(c, m, 4) == LUA_MACHINE_VT && !lua_exec(c, m, "return rnCard and 'in' or ''", out, sizeof out) && !out[0]) {
+        size_t i = 0;
+        for (; i + 1 < sizeof name && ch_ptr_ok(c, a[0] + (uint32_t)i, 1u) && (name[i] = (char)ld(c, a[0] + (uint32_t)i, 1)); i++) {}
+        name[i] = 0;
+        int rc = lua_exec(c, m, card_src, out, sizeof out);
+        if (rc || strcmp(out, "not yet")) rn_log("card: VM %08x, %s%s, before script %s (loader %08x)", m, rc ? "error " : "", out, name, card_at[k].fn);
+    }
+    c->r[ECX] = m;
+    return c->halt ? 0 : call_guest(c, card_at[k].fn, 4, a);
+}
+static uint32_t card_load0_(Ctx *c) { return card_load(c, 0); }
+static uint32_t card_load1_(Ctx *c) { return card_load(c, 1); }
+static uint32_t card_load2_(Ctx *c) { return card_load(c, 2); }
+
+void rn_card_install(Ctx *c) {
+    static const char *const name[3] = {"card_load0", "card_load1", "card_load2"};
+    const char *v = getenv("RN_CARD");
+    uint32_t at[3];
+    for (int k = 0; k < 3; k++) at[k] = host_addr_of("rn", name[k]);       // registered in every run: a snapshot checks the order of the host names
+    if (v && v[0] == '0') return;
+    card_on = 1;
+    for (int k = 0; k < 3; k++)
+        if (!ch_ptr_ok(c, card_at[k].slot, 4) || ld(c, card_at[k].slot, 4) != card_at[k].fn) { rn_log("card: slot %08x is not the GOG exe's", card_at[k].slot); return; }
+    for (int k = 0; k < 3; k++) st(c, card_at[k].slot, at[k], 4);
+    rn_log("card: script loaders of C_ScriptMachine hooked (+0xa4, +0xb0, +0xc8)");
 }
 
 #ifdef __EMSCRIPTEN__
@@ -80,4 +165,7 @@ EMSCRIPTEN_KEEPALIVE uint32_t rn_lua_out(void) { return (uint32_t)(uintptr_t)lua
 EMSCRIPTEN_KEEPALIVE uint32_t rn_lua_err(void) { return lua_err; }
 EMSCRIPTEN_KEEPALIVE uint32_t rn_lua_done(void) { return __atomic_load_n(&lua_done, __ATOMIC_ACQUIRE); }
 EMSCRIPTEN_KEEPALIVE uint32_t rn_lua_run(void) { return __atomic_add_fetch(&lua_seq, 1u, __ATOMIC_RELEASE); }
+EMSCRIPTEN_KEEPALIVE uint32_t rn_call_buf(void) { return (uint32_t)(uintptr_t)page_call; }
+EMSCRIPTEN_KEEPALIVE uint32_t rn_call_done(void) { return __atomic_load_n(&call_done, __ATOMIC_ACQUIRE); }
+EMSCRIPTEN_KEEPALIVE uint32_t rn_call_run(uint32_t n) { call_n = n < CALLS ? n : CALLS; return __atomic_add_fetch(&call_seq, 1u, __ATOMIC_RELEASE); }
 #endif

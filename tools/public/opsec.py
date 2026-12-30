@@ -11,7 +11,7 @@ FAIL classes
   word     a word of the private list (--words; one per line, '#' comments, '!text' = allowed on purpose)
   file     anything that is not source or text: binaries, game data, archives, media, dotfiles, files over 1 MB,
            symlinks; images are allowed only under the folders in IMAGE_OK and only without metadata
-  git      (when --root is a git checkout) more than one author, or an author that is not a no-reply identity
+  git      (when --root is a git checkout) more than one GitHub account, or an author that is not a no-reply identity
 WARN classes (--strict makes them fail): internal jargon that tells nothing about a person but reads as a private note.
 The scan reads every file as bytes: a file it cannot decode is a `file` failure, never a skipped file.
 """
@@ -30,7 +30,7 @@ RULES = [
     ('path', re.compile(r"/Users/[A-Za-z0-9._-]+|/home/[a-z][a-z0-9._-]*|/Volumes/[A-Za-z0-9._-]+|[A-Za-z]:\\\\?Users\\\\?[A-Za-z0-9._-]+"
                         r"|/private/tmp/[a-z]+-\d+|/var/folders/[a-z0-9_]{2}/")),
     ('net', re.compile(r"(?<![0-9.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}(?![0-9.])"
-                       r"|\b[A-Za-z0-9-]+s?-(?:Mac|MacBook|iMac|PC|Laptop)[A-Za-z0-9-]*\.local\b|\b[A-Za-z0-9-]+\.(?:lan|internal|ts\.net)\b")),
+                       r"|\b[A-Za-z0-9-]+s?-(?:Mac|MacBook|iMac|PC|Laptop)[A-Za-z0-9-]*\.local\b|\b[A-Za-z0-9-]+\.(?:lan|internal|ts\.net)\b(?!\?\.)")),
     ('secret', re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}"
                           r"|AIza[0-9A-Za-z_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY|(?i:bearer)\s+[A-Za-z0-9._~+/-]{20,}"
                           r"|(?i:(?:api[_-]?key|secret|token|passwd|password|account[_-]?id|client[_-]?secret)\s*[\"']?\s*[:=]\s*[\"']?)(?:[0-9a-f]{32,}|[A-Za-z0-9+/_-]{40,})")),
@@ -132,8 +132,10 @@ def main():
                     warns.append((cls, s, n, line.strip()[:110]))
     if (root / '.git').exists():
         who = set(subprocess.run(['git', '-C', str(root), 'log', '--all', '--format=%an <%ae>%n%cn <%ce>'], capture_output=True, text=True).stdout.split('\n')) - {''}
-        if len(who) > 1:
-            fails.append(('git', '.git', 0, f'{len(who)} identities in history'))
+        # GitHub gives one account two no-reply addresses, `login@` and `number+login@`: the same person.
+        people = {re.sub(r'<\d+\+', '<', w) for w in who}
+        if len(people) > 1:
+            fails.append(('git', '.git', 0, f'{len(people)} identities in history'))
         for w in who:
             if 'noreply' not in w:
                 fails.append(('git', '.git', 0, 'an identity in history is not a no-reply address'))

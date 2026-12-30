@@ -10,9 +10,11 @@
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include <emscripten/threading.h>
+#include "deadline.h"
 #endif
 #include "host.h"
 #include "images.h"
+#include "snap.h"
 
 #define PROCESS_ID 0x8
 #define WAIT_TIMEOUT 0x102u
@@ -82,6 +84,8 @@ typedef struct WaitNode {
     int n_keys;     // 0 = wildcard (woken by notify_all)
     int is_all;     // WaitForMultipleObjects(bWaitAll=TRUE): wake does not consume a 1-waiter budget
     uint64_t woke_ns;
+    struct Thread *vt;           // host/park.inc: a parked guest thread (no host thread waits); NULL = a blocked host thread
+    int grace;                   // host/park.inc: parkable, still on its host thread
 } WaitNode;
 static WaitNode *wait_head, *wait_tail;
 
@@ -215,13 +219,55 @@ void host_park_us(uint32_t us) {
     if (!emscripten_is_main_browser_thread()) {
         static _Atomic uint32_t rn_park_zero;
         emscripten_current_thread_process_queued_calls();
-        emscripten_futex_wait((void *)&rn_park_zero, 0, (double)us / 1000.0);
+        host_wait_change((void *)&rn_park_zero, 0, (double)us / 1000.0);
         emscripten_current_thread_process_queued_calls();
         return;
     }
 #endif
     struct timespec ts = {(time_t)(us / 1000000u), (long)(us % 1000000u) * 1000L};
     nanosleep(&ts, NULL);
+}
+// The system timer decides what a short sleep costs: 100 us take 130 us on macOS, but a timer that ticks every 15.6 ms
+// (Windows by default) rounds each one up to the next tick. Measured, not guessed from the browser's name: two sleeps
+// in a row over a millisecond late (one is a busy machine) mark the timer coarse for 256 times what the last one cost, so
+// testing it again costs 0.4 % of the time.
+// rn_nap: sleeps measured, late ones, longest in us, total us; short waits polled instead (host/deadline.h), us polled.
+static _Atomic uint32_t rn_nap[6];
+static _Atomic uint32_t late_run;                        // late sleeps in a row
+static _Atomic uint64_t coarse_until_ns;
+#ifdef __EMSCRIPTEN__
+EMSCRIPTEN_KEEPALIVE uint32_t rn_nap_stats(void) { return (uint32_t)(uintptr_t)rn_nap; }
+#endif
+static void nap_done(uint32_t us, uint64_t t0, uint64_t t1) {
+    uint64_t took = t1 - t0, w = took / 1000;
+    uint32_t took_us = w > UINT32_MAX ? UINT32_MAX : (uint32_t)w;
+    if (atomic_load_explicit(&rn_nap[0], memory_order_relaxed) < 1000000) {
+        atomic_fetch_add_explicit(&rn_nap[0], 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&rn_nap[3], took_us, memory_order_relaxed);
+    }
+    if (took_us > atomic_load_explicit(&rn_nap[2], memory_order_relaxed)) atomic_store_explicit(&rn_nap[2], took_us, memory_order_relaxed);
+    if (took_us <= us + 1000) { atomic_store_explicit(&late_run, 0, memory_order_relaxed); return; }
+    atomic_fetch_add_explicit(&rn_nap[1], 1, memory_order_relaxed);
+    if (atomic_fetch_add_explicit(&late_run, 1, memory_order_relaxed)) atomic_store_explicit(&coarse_until_ns, t1 + took * 256, memory_order_relaxed);
+}
+static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+#ifdef __EMSCRIPTEN__
+int host_coarse_timer(void) {
+    uint64_t until = atomic_load_explicit(&coarse_until_ns, memory_order_relaxed);
+    return until && mono_ns() < until;
+}
+_Thread_local struct HostPoll host_poll = {100, 0};
+void host_polled(double ms) {
+    atomic_fetch_add_explicit(&rn_nap[4], 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&rn_nap[5], (uint32_t)(ms * 1000), memory_order_relaxed);
+}
+#endif
+int host_nap(uint32_t us) {
+    uint64_t t0 = mono_ns();
+    if (t0 < atomic_load_explicit(&coarse_until_ns, memory_order_relaxed)) { sched_yield(); return 0; }
+    host_park_us(us);
+    nap_done(us, t0, mono_ns());
+    return 1;
 }
 static uint32_t yield_backoff(uint32_t ra) {
     uint64_t now = now_us();
@@ -248,11 +294,11 @@ static uint32_t spin_backoff(void) {
 void rn_spin(void) {
     uint32_t park = spin_backoff();
     if (rn_par && !rn_hl_held) {
-        if (park) host_park_us(park); else sched_yield();
+        if (park) host_nap(park); else sched_yield();
         return;
     }
     gil_release();
-    if (park) host_park_us(park); else sched_yield();
+    if (park) host_nap(park); else sched_yield();
     gil_acquire();
 }
 static void count_hold(void) {
@@ -276,9 +322,13 @@ void gil_release(void) {
     gil_handoff_locked();
     pthread_mutex_unlock(&gm);
 }
+static void park_runnable(Thread *t);    // host/park.inc
+static void park_grace(WaitNode *wn, int on);
 static void wn_wake(WaitNode *n, uint64_t wns) {
     n->woke_ns = wns;
+    if (n->grace) park_grace(n, 0);
     atomic_store_explicit(&n->woke, 1u, memory_order_release);
+    if (n->vt) { park_runnable(n->vt); return; }
     if (n->cv) {
         pthread_cond_signal(n->cv);
     } else {
@@ -317,8 +367,149 @@ static void notify(void) {
     if (fg && !was_held) feel_gm_tag_leave(FEEL_PSEUDO_WAIT_NOTIFY);
     gm_unlock();
 }
+
+// ---- per-Handle atomic futexes (H_EVENT / H_SEMAPHORE under rn_par) ---------------------------------
+// Moves single-handle WaitForSingleObject / SetEvent / ResetEvent / ReleaseSemaphore off global gm.
+// On wasm32, uses native emscripten_futex_wait/wake directly on &h->sync_state. On POSIX/macOS, uses
+// a 64-bucket cache-line-aligned condvar table so Handle stays trivially copyable for snap_save/load.
+#define SYNC_CLOSING_VAL 0xffffffffu
+#ifdef __EMSCRIPTEN__
+static void h_futex_wait(_Atomic uint32_t *addr, uint32_t expected, uint64_t timeout_us, int has_timeout) {
+    host_wait_change((void *)addr, expected, has_timeout ? (double)timeout_us / 1000.0 : INFINITY);
+}
+static void h_futex_wake(_Atomic uint32_t *addr, int count) {
+    emscripten_futex_wake((void *)addr, count);
+}
+#else
+#define HFUTEX_BUCKETS 64
+typedef struct {
+    _Alignas(128) pthread_mutex_t mu;
+    pthread_cond_t cv;
+} HFutexBucket;
+static HFutexBucket hfutex_bkts[HFUTEX_BUCKETS];
+static pthread_once_t hfutex_once = PTHREAD_ONCE_INIT;
+static void hfutex_init(void) {
+    for (int i = 0; i < HFUTEX_BUCKETS; i++) {
+        pthread_mutex_init(&hfutex_bkts[i].mu, NULL);
+        pthread_cond_init(&hfutex_bkts[i].cv, NULL);
+    }
+}
+static inline HFutexBucket *hfutex_bkt(const _Atomic uint32_t *addr) {
+    pthread_once(&hfutex_once, hfutex_init);
+    uintptr_t h = (uintptr_t)addr;
+    h ^= h >> 12;
+    return &hfutex_bkts[(h >> 6) & (HFUTEX_BUCKETS - 1)];
+}
+static void h_futex_wait(_Atomic uint32_t *addr, uint32_t expected, uint64_t timeout_us, int has_timeout) {
+    HFutexBucket *b = hfutex_bkt(addr);
+    pthread_mutex_lock(&b->mu);
+    if (atomic_load_explicit(addr, memory_order_acquire) == expected) {
+        if (has_timeout) {
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t ns = (uint64_t)ts.tv_nsec + timeout_us * 1000ull;
+            ts.tv_sec += (time_t)(ns / 1000000000ull);
+            ts.tv_nsec = (long)(ns % 1000000000ull);
+            pthread_cond_timedwait(&b->cv, &b->mu, &ts);
+        } else {
+            pthread_cond_wait(&b->cv, &b->mu);
+        }
+    }
+    pthread_mutex_unlock(&b->mu);
+}
+static void h_futex_wake(_Atomic uint32_t *addr, int count) {
+    (void)count; // broadcast within bucket prevents lost wakeups across colliding handles
+    HFutexBucket *b = hfutex_bkt(addr);
+    pthread_mutex_lock(&b->mu);
+    pthread_cond_broadcast(&b->cv);
+    pthread_mutex_unlock(&b->mu);
+}
+#endif
+
+static int sync_try_take(Handle *h) {
+    if (h->kind == H_EVENT) {
+        if (h->manual) return atomic_load_explicit(&h->sync_state, memory_order_acquire) == 1u;
+        uint32_t expected = 1u;
+        return atomic_compare_exchange_strong_explicit(
+            &h->sync_state, &expected, 0u, memory_order_acq_rel, memory_order_acquire);
+    }
+    if (h->kind == H_SEMAPHORE) {
+        uint32_t cur = atomic_load_explicit(&h->sync_state, memory_order_acquire);
+        while (cur > 0u && cur != SYNC_CLOSING_VAL) {
+            if (atomic_compare_exchange_weak_explicit(
+                    &h->sync_state, &cur, cur - 1u, memory_order_acq_rel, memory_order_acquire))
+                return 1;
+        }
+        return 0;
+    }
+    return -1;
+}
+static int sync_ready(Handle *h) {
+    uint32_t cur = atomic_load_explicit(&h->sync_state, memory_order_acquire);
+    if (h->kind == H_EVENT) return cur == 1u;
+    if (h->kind == H_SEMAPHORE) return cur > 0u && cur != SYNC_CLOSING_VAL;
+    return -1;
+}
+static void sync_event_signal(Handle *h) {
+    if (atomic_load_explicit(&h->sync_closing, memory_order_acquire)) return;
+    atomic_store_explicit(&h->sync_state, 1u, memory_order_seq_cst);
+    if (atomic_load_explicit(&h->sync_waiters, memory_order_seq_cst) > 0u)
+        h_futex_wake(&h->sync_state, h->manual ? 0x7fffffff : 1);
+    if (atomic_load_explicit(&h->gm_waiters, memory_order_seq_cst) > 0u)
+        notify_target(WKEY_H(h), h->manual ? 1024 : 1);
+}
+static void sync_event_reset(Handle *h) {
+    if (atomic_load_explicit(&h->sync_closing, memory_order_acquire)) return;
+    uint32_t expected = 1u;
+    atomic_compare_exchange_strong_explicit(
+        &h->sync_state, &expected, 0u, memory_order_seq_cst, memory_order_relaxed);
+}
+static int sync_sem_release(Handle *h, uint32_t add, uint32_t *prev_out) {
+    if ((int32_t)add <= 0 || atomic_load_explicit(&h->sync_closing, memory_order_acquire)) return 0;
+    uint32_t max = h->owner;
+    uint32_t cur = atomic_load_explicit(&h->sync_state, memory_order_relaxed);
+    for (;;) {
+        if (cur == SYNC_CLOSING_VAL || cur > max || add > max - cur) return 0;
+        if (atomic_compare_exchange_weak_explicit(
+                &h->sync_state, &cur, cur + add, memory_order_seq_cst, memory_order_relaxed))
+            break;
+    }
+    if (prev_out) *prev_out = cur;
+    if (atomic_load_explicit(&h->sync_waiters, memory_order_seq_cst) > 0u)
+        h_futex_wake(&h->sync_state, (int)add);
+    if (atomic_load_explicit(&h->gm_waiters, memory_order_seq_cst) > 0u)
+        notify_target(WKEY_H(h), (int)add);
+    return 1;
+}
+
+static int park_wanted(uint64_t deadline, int n_keys);
+static void park_self(WaitNode *wn);
+static double park_ms(void);
+static void park_stuck(int d);
+static int park_queued(void);
+// RN_THREADLOG=1: where each guest thread blocks. A thread whose waits are all in its own outermost loop could share a worker; one that
+// waits deeper cannot without stack switching. rn_thread_census() returns the table as text.
+static int tc_on = -1;
+int threads_index(struct Thread *t);
+typedef struct { uint32_t ra, n; uint64_t us; } WaitSite;
+static WaitSite tc_site[MAX_THREADS][6];
+static void tc_wait(uint32_t ra, uint64_t us) {
+    WaitSite *w = tc_site[threads_index(self) - 1];
+    int k = 0;
+    while (k < 5 && w[k].n && w[k].ra != ra) k++;             // the last row gathers the rest
+    w[k].ra = k < 5 ? ra : 0xffffffffu; w[k].n++; w[k].us += us;
+}
 // Give up the GIL until one of keys[0..n_keys-1] (or any object if n_keys==0) is notified or deadline (µs, 0=none) passes.
+static void wait_change_keys_(uint64_t deadline, const uint64_t *keys, int n_keys, int is_all);
 static void wait_change_keys(uint64_t deadline, const uint64_t *keys, int n_keys, int is_all) {
+    if (__builtin_expect(tc_on < 0, 0)) tc_on = getenv("RN_THREADLOG") != NULL;
+    if (__builtin_expect(!tc_on || !self, 1)) { wait_change_keys_(deadline, keys, n_keys, is_all); return; }
+    uint32_t ra = ld(&self->ctx, self->ctx.r[ESP], 4);         // the wait API's return address, or the caller of EnterCriticalSection
+    uint64_t t0 = now_us();
+    wait_change_keys_(deadline, keys, n_keys, is_all);
+    tc_wait(ra, now_us() - t0);
+}
+static void wait_change_keys_(uint64_t deadline, const uint64_t *keys, int n_keys, int is_all) {
     uint64_t t0 = is_main ? now_us() : 0;
     int par = rn_par && rn_hl_held;      // rn_par: gm is held (the host lock); the wait below releases it
 #ifdef __EMSCRIPTEN__
@@ -333,11 +524,16 @@ static void wait_change_keys(uint64_t deadline, const uint64_t *keys, int n_keys
     int fg = par && feel_gm_active();
     uint32_t saved_k = fg ? atomic_load_explicit(&gm_holder_k, memory_order_relaxed) : 0;
     uint64_t t_slp0 = fg ? feel_now_ns() : 0;
-    WaitNode wn = { wait_tail, NULL, par_futex ? NULL : my_cv(), 0, keys, n_keys, is_all, 0 };
+    WaitNode wn = { wait_tail, NULL, par_futex ? NULL : my_cv(), 0, keys, n_keys, is_all, 0, NULL };
     if (wait_tail) wait_tail->next = &wn;
     else wait_head = &wn;
     wait_tail = &wn;
     if (!par) gil_handoff_locked();
+    // A critical section waits inside its API and does not park. It is short, so it does not count as stuck either: that
+    // would start a host thread for it. The watchdog covers an owner that is queued.
+    int cs = n_keys && keys[0] >> 32 == 2;
+    int parkable = par_futex && !cs && park_wanted(deadline, n_keys), stuck = par && !cs && !parkable;
+    if (stuck) park_stuck(1);
     if (__builtin_expect(rn_prof_va_on, 0)) rn_prof_va_idle(1);
     for (;;) {
         if (atomic_load_explicit(&wn.woke, memory_order_acquire)) break;
@@ -353,6 +549,16 @@ static void wait_change_keys(uint64_t deadline, const uint64_t *keys, int n_keys
                 wait_ms = (double)step / 1000.0;
             } else if (n_keys == 0) {
                 wait_ms = 100.0;
+            } else if (parkable == 1 && !park_queued()) {
+                wait_ms = park_ms();        // a short wait keeps its host thread; a longer one gives it back (park_self)
+                parkable = 2;
+                park_grace(&wn, 1);
+            } else if (parkable) {
+                park_grace(&wn, 0);
+                park_self(&wn);             // does not return when the thread can be resumed from its guest stack
+                parkable = 0;
+                if (atomic_load_explicit(&wn.woke, memory_order_acquire)) break;
+                park_stuck(stuck = 1);
             }
             if (fg) {
                 if (saved_k) atomic_store_explicit(&gm_last_k, saved_k, memory_order_relaxed);
@@ -360,7 +566,7 @@ static void wait_change_keys(uint64_t deadline, const uint64_t *keys, int n_keys
             }
             rn_hl_held = 0;
             pthread_mutex_unlock(&gm);
-            emscripten_futex_wait((void *)&wn.woke, 0, wait_ms);
+            host_wait_change((void *)&wn.woke, 0, wait_ms);
             pthread_mutex_lock(&gm);
             rn_hl_held = 1;
             if (fg) atomic_store_explicit(&gm_holder_k, saved_k, memory_order_relaxed);
@@ -394,6 +600,8 @@ static void wait_change_keys(uint64_t deadline, const uint64_t *keys, int n_keys
         tls_feel_excl_ns += (t_slp1 > t_slp0 ? (t_slp1 - t_slp0) : 0);
         tls_feel_wake_ns += wake_ns;
     }
+    if (wn.grace) park_grace(&wn, 0);
+    if (stuck) park_stuck(-1);
     if (wn.prev) wn.prev->next = wn.next;
     else wait_head = wn.next;
     if (wn.next) wn.next->prev = wn.prev;
@@ -454,6 +662,10 @@ void rn_threads_live(int d, const char *who) {
     while (n > p && !atomic_compare_exchange_weak(&peak, &p, n)) {}
     if (on) rn_log("threads: %c%s live %d peak %d", d > 0 ? '+' : '-', who, n, n > p ? n : p);
 }
+#define PARK_KEYS 8                      // the most objects a parked wait may have
+static _Thread_local uint32_t wait_born[PARK_KEYS]; // of the wait this thread is in
+static _Thread_local const uint32_t *wait_resume_born; // set by unpark for the wait it calls again, which takes it
+static __thread int on_carrier;         // host/park.inc: this host thread serves guest threads one after another
 static void *run(void *arg) {
     Thread *t = arg;
     self = t;
@@ -476,7 +688,7 @@ static void *run(void *arg) {
     dispatch_thread_exit(t->id);
     notify();
     gil_release();
-    rn_threads_live(-1, "guest");
+    if (!on_carrier) rn_threads_live(-1, "guest");
     return NULL;
 }
 // Threads blocked in a wait on each waitable handle, for PulseEvent: a pulse releases a waiter, or is lost.
@@ -514,11 +726,12 @@ static void timer_loop(Thread *t) {
             if (t->killed) break;
             if (t->timer_flags & 0x30) {
                 Handle *h = get_handle(t->start);
-                if (h && h->kind == H_EVENT && (t->timer_flags & 0x10)) { h->signaled = 1; notify_target(WKEY_H(h), h->manual ? 1024 : 1); }
+                if (h && h->kind == H_EVENT && (t->timer_flags & 0x10)) { sync_event_signal(h); }
                 else if (h && h->kind == H_EVENT) {
                     // PulseEvent: an auto-reset event lets one blocked waiter go (it takes the signal) and stays reset.
                     if (h->manual) { rn_halt(c, "TIME_CALLBACK_EVENT_PULSE on a manual-reset event"); rn_stop(c); }
-                    if (blocked_on(t->start)) { h->signaled = 1; notify_target(WKEY_H(h), 1); }
+                    if (atomic_load_explicit(&h->sync_waiters, memory_order_seq_cst) > 0u || blocked_on(t->start))
+                        sync_event_signal(h);
                 }
             } else {
                 uint32_t args[5] = {t->timer_id, 0, t->timer_user, 0, 0};
@@ -545,7 +758,9 @@ static void start_fn(Thread *t, void *(*fn)(void *)) {
     if (err) { fprintf(stderr, "pthread_create failed\n"); exit(1); }
     pthread_detach(t->pt);
 }
-static void start(Thread *t) { start_fn(t, run); }
+static int park_start(Thread *t, int mode);
+enum { PM_ATTACHED, PM_FRESH, PM_SNAP, PM_PARKED };
+static void start(Thread *t) { if (!park_start(t, PM_FRESH)) start_fn(t, run); }
 static Thread *thread_of(uint32_t h) {
     Handle *x = get_handle(h);
     return x && x->kind == H_THREAD ? x->thread : NULL;
@@ -679,6 +894,7 @@ static uint32_t GetExitCodeThread_(Ctx *c) {
     return 1;
 }
 // msvcrt _endthreadex 0x10803852 (AfxEndThread, the end of the sound thread proc 0x10303360). Lifted frames hold no state.
+static void park_exit(void);
 static uint32_t ExitThread_(Ctx *c) {
     if (!self || self->is_timer) { rn_halt(c, "ExitThread(%u) on the main or a timer thread", ARG(0)); return 0; }
     self->exit_code = ARG(0);
@@ -689,6 +905,7 @@ static uint32_t ExitThread_(Ctx *c) {
     notify();
     gil_release();
     if (__builtin_expect(rn_prof_va_on, 0)) rn_prof_va_thread_end();
+    park_exit();                            // a carrier takes its next guest thread
     rn_threads_live(-1, "guest");
     pthread_exit(NULL);
 }
@@ -904,9 +1121,8 @@ static int try_take(Ctx *c, uint32_t hv) {
     if (!h) return -1;
     switch (h->kind) {
     case H_EVENT:
-        if (!h->signaled) return 0;
-        if (!h->manual) h->signaled = 0;
-        return 1;
+    case H_SEMAPHORE:
+        return sync_try_take(h);
     case H_MUTEX:
         if (h->count && h->owner != tid(c)) return 0;
         h->owner = tid(c);
@@ -914,10 +1130,6 @@ static int try_take(Ctx *c, uint32_t hv) {
         return 1;
     case H_THREAD:
         return h->thread ? h->thread->state == T_DONE : -1;
-    case H_SEMAPHORE:
-        if (!h->count) return 0;
-        h->count--;
-        return 1;
     case H_TIMER:
         return timer_take(hv, h);
     }
@@ -925,38 +1137,158 @@ static int try_take(Ctx *c, uint32_t hv) {
 }
 static uint64_t deadline_of(uint32_t ms) { return ms == INFINITE ? 0 : now_us() + (uint64_t)ms * 1000 + (ms == 0); }
 
-static uint32_t WaitForSingleObject_(Ctx *c) {
-    win32_clock_sync();
-    uint32_t h = ARG(0), ms = ARG(1);
+// A handle closed during a wait on it. Windows keeps the object for whoever waits, so the wait goes on: to its timeout, or until the
+// process ends. The achievements thread does this at every Exit Game: it waits for ever (0x1878070) on the event that the module's
+// destructor closes (0x187ae2f). Answering WAIT_FAILED instead would send it on through an object that is being destroyed.
+uint32_t handle_birth(uint32_t h);
+static uint32_t wait_orphan(uint64_t dl) {
+    static _Atomic int said;
+    if (!atomic_exchange(&said, 1)) rn_log("threads: a handle was closed under a thread that waits on it; it sleeps on, as on Windows");
+    for (uint64_t never = 3ULL << 32; !dl || now_us() < dl;) wait_change_keys(dl, &never, 1, 0);
+    return WAIT_TIMEOUT;
+}
+static uint32_t wait_single_gm(Ctx *c, uint32_t h, uint32_t ms) {
     uint64_t dl = deadline_of(ms);
+    const uint32_t *was = wait_resume_born;       // a parked thread goes on with this wait (host/park.inc unpark)
+    wait_resume_born = NULL;
+    uint32_t born = wait_born[0] = was ? was[0] : handle_birth(h);
+    if (was && handle_birth(h) != born) return wait_orphan(dl);
     for (;;) {
-        int r = try_take(c, h);
-        // NULL: Windows returns WAIT_FAILED with ERROR_INVALID_HANDLE. MP2 sndmfc's voice setup (loop 0x10605670 ->
+        int r = born ? try_take(c, h) : -1;
+        // No such handle: Windows returns WAIT_FAILED with ERROR_INVALID_HANDLE. MP2 sndmfc's voice setup (loop 0x10605670 ->
         // 0x10607e00) waits on its mutex 0x106178ac before CreateMutexA at 0x1060571a creates it, and goes on.
-        if (r < 0 && !h) { static int n; if (!n++) rn_log("WaitForSingleObject(NULL) -> WAIT_FAILED (as Windows)"); set_error(c, 6); return 0xffffffffu; }
-        if (r < 0) { rn_halt(c, "WaitForSingleObject on handle %08x", h); return 0; }
+        if (!born) { static int n; if (n++ < 5) rn_log("WaitForSingleObject on closed handle %08x -> WAIT_FAILED (as Windows)", h); set_error(c, 6); return 0xffffffffu; }
+        if (r < 0) { rn_halt(c, "WaitForSingleObject on handle %08x", h); return 0; }       // a kind of object the host cannot wait on
         if (r) return 0;
         if (ms == 0 || (dl && now_us() >= dl)) return WAIT_TIMEOUT;
         uint64_t cap = timer_cap(dl, h);
         if (ms == INFINITE && nthreads == 0 && !cap) { rn_halt(c, "WaitForSingleObject(INFINITE) with no other thread"); return 0; }
-        uint64_t hk = WKEY_H(get_handle(h));
+        Handle *hp = get_handle(h);
+        int is_sync = hp && (hp->kind == H_EVENT || hp->kind == H_SEMAPHORE);
+        if (is_sync) {
+            atomic_fetch_add_explicit(&hp->gm_waiters, 1u, memory_order_seq_cst);
+            if (sync_ready(hp)) {
+                atomic_fetch_sub_explicit(&hp->gm_waiters, 1u, memory_order_relaxed);
+                continue;
+            }
+        }
+        uint64_t hk = WKEY_H(hp);
         blocked_add(h, 1);
         wait_change_keys(cap, &hk, 1, 0);
         blocked_add(h, -1);
+        if (handle_birth(h) != born) return wait_orphan(dl);        // before the counter below: it may be another object's by now
+        if (is_sync) atomic_fetch_sub_explicit(&hp->gm_waiters, 1u, memory_order_relaxed);
     }
+}
+
+static uint32_t WaitForSingleObject_(Ctx *c) {
+    win32_clock_sync();
+    uint32_t hv = ARG(0), ms = ARG(1);
+    if (rn_par && !rn_hl_held) {
+        Handle *h = get_handle(hv);
+        int kind = h ? h->kind : H_FREE;
+        if (!wait_resume_born && h && (kind == H_EVENT || kind == H_SEMAPHORE) &&
+            !atomic_load_explicit(&h->sync_closing, memory_order_acquire)) {
+            if (sync_try_take(h)) return 0;
+            if (ms == 0) return WAIT_TIMEOUT;
+            uint64_t dl = deadline_of(ms);
+            if (__builtin_expect(tc_on < 0, 0)) tc_on = getenv("RN_THREADLOG") != NULL;
+            if (!park_wanted(dl, 1) && !(tc_on && self) && !feel_gm_active()) {
+                if (ms == INFINITE && __atomic_load_n(&nthreads, __ATOMIC_RELAXED) == 0) {
+                    dispatch_set_in(1);
+                    gil_acquire();
+                    rn_halt(c, "WaitForSingleObject(INFINITE) with no other thread");
+                    gil_release();
+                    dispatch_set_in(0);
+                    return 0;
+                }
+                uint32_t gen = atomic_load_explicit(&h->sync_gen, memory_order_acquire);
+                atomic_fetch_add_explicit(&h->sync_waiters, 1u, memory_order_seq_cst);
+                if (atomic_load_explicit(&h->sync_closing, memory_order_seq_cst) ||
+                    atomic_load_explicit(&h->sync_gen, memory_order_acquire) != gen || h->kind != kind) {
+                    atomic_fetch_sub_explicit(&h->sync_waiters, 1u, memory_order_acq_rel);
+                    set_error(c, 6);
+                    return 0xffffffffu;
+                }
+                uint64_t t0 = is_main ? now_us() : 0;
+                if (__builtin_expect(rn_prof_va_on, 0)) rn_prof_va_idle(1);
+                uint32_t res = 0;
+                int closed = 0;
+                for (;;) {
+                    // Snapshot-quiesce Dekker barrier: clear busy.in=0 (seq_cst) before checking rn_snap_stop
+                    // so we never consume sync_state while threads_quiesced() considers this thread restartable.
+                    dispatch_set_in(0);
+                    if (__builtin_expect(rn_snap_stop, 0)) {
+                        dispatch_set_in(1);
+                        snap_hold();
+                        continue;
+                    }
+                    if (sync_try_take(h)) { res = 0; break; }
+                    if (atomic_load_explicit(&h->sync_closing, memory_order_acquire) ||
+                        atomic_load_explicit(&h->sync_gen, memory_order_acquire) != gen || h->kind != kind) { closed = 1; break; }
+                    uint64_t now = dl ? now_us() : 0;
+                    if (dl && now >= dl) { res = WAIT_TIMEOUT; break; }
+                    uint64_t step = dl ? dl - now : 0;
+                    if (dl && step > 1000 && rn_ffwd_on()) step = 1000;
+                    dispatch_set_in(1);
+                    if (__builtin_expect(rn_snap_stop, 0)) { snap_hold(); continue; }
+                    h_futex_wait(&h->sync_state, 0u, step, dl != 0);
+                }
+                atomic_fetch_sub_explicit(&h->sync_waiters, 1u, memory_order_acq_rel);      // the slot may be another object's from here on
+                if (closed) {
+                    dispatch_set_in(1);
+                    gil_acquire();
+                    res = wait_orphan(dl);
+                    gil_release();
+                    dispatch_set_in(0);
+                }
+                if (__builtin_expect(rn_prof_va_on, 0)) rn_prof_va_idle(0);
+                if (is_main) rn_telem.idle_main_ms += (double)(now_us() - t0) / 1000;
+                if (self && __atomic_load_n(&self->suspended, __ATOMIC_ACQUIRE)) { par_lock(); par_unlock(); }
+                return res;
+            }
+        }
+        dispatch_set_in(1);
+        gil_acquire();
+        uint32_t r = wait_single_gm(c, hv, ms);
+        gil_release();
+        dispatch_set_in(0);
+        return r;
+    }
+    return wait_single_gm(c, hv, ms);
 }
 // try_take without taking: 1 = a wait would be satisfied now.
 static int ready(Ctx *c, uint32_t hv) {
     Handle *h = get_handle(hv);
     if (!h) return -1;
     switch (h->kind) {
-    case H_EVENT: return h->signaled;
+    case H_EVENT:
+    case H_SEMAPHORE: return sync_ready(h);
     case H_MUTEX: return !h->count || h->owner == tid(c);
     case H_THREAD: return h->thread ? h->thread->state == T_DONE : -1;
-    case H_SEMAPHORE: return h->count != 0;
     case H_TIMER: { int k = timer_slot(hv); return h->signaled || (k >= 0 && timers[k].due && now_us() >= timers[k].due); }
     }
     return -1;
+}
+// Roll back a partial WaitForMultipleObjects(bWaitAll=TRUE) take if a lock-free WaitForSingleObject
+// consumed one of the remaining event/semaphore handles concurrently.
+static void untake(uint32_t hv) {
+    Handle *h = get_handle(hv);
+    if (!h) return;
+    switch (h->kind) {
+    case H_EVENT:
+        if (!h->manual) sync_event_signal(h);
+        break;
+    case H_SEMAPHORE:
+        sync_sem_release(h, 1u, NULL);
+        break;
+    case H_MUTEX:
+        if (h->count && !--h->count) h->owner = 0;
+        break;
+    case H_TIMER:
+        if (!h->manual) h->signaled = 1;
+        break;
+    }
 }
 // Wait-all takes nothing until every object is ready, then takes them all (we hold the GIL or the host lock). Its
 // waiters are not counted for PulseEvent: a pulse they could not consume would leave the event signaled.
@@ -970,36 +1302,82 @@ uint32_t threads_wait(Ctx *c, uint32_t n, uint32_t arr, int all, uint32_t ms, in
         }
         if (bad) { set_error(c, 87); return 0xffffffffu; }      // ERROR_INVALID_PARAMETER, WAIT_FAILED
     }
+    uint32_t born[64];
+    const uint32_t *was = wait_resume_born;       // as in wait_single_gm; a parked wait has at most PARK_KEYS objects
+    wait_resume_born = NULL;
+    if (was) memcpy(born, was, n * sizeof *born);
+    else for (uint32_t k = 0; k < n && k < 64; k++)
+        if (!(born[k] = handle_birth(ld(c, arr + 4 * k, 4)))) { set_error(c, 6); return 0xffffffffu; }      // no such handle: ERROR_INVALID_HANDLE, WAIT_FAILED
+    memcpy(wait_born, born, (n < PARK_KEYS ? n : PARK_KEYS) * sizeof *born);
     for (;;) {
         uint32_t taken = 0;
+        // A member closed during the wait never signals (wait_orphan above), and what lives in its slot now is not ours: counting that
+        // one as ready spins here with the host lock held.
+        uint64_t gone = 0;
+        for (uint32_t k = 0; k < n && k < 64; k++) if (handle_birth(ld(c, arr + 4 * k, 4)) != born[k]) gone |= 1ull << k;
+        if (gone && all) return wait_orphan(dl);
+#define GONE(k) ((k) < 64 && (gone >> (k) & 1))
         for (uint32_t k = 0; k < n; k++) {
             uint32_t h = ld(c, arr + 4 * k, 4);
+            if (GONE(k)) continue;
             int r = all ? ready(c, h) : try_take(c, h);
             if (r < 0) { rn_halt(c, "WaitForMultipleObjects on handle %08x", h); return 0; }
             if (r && !all) return k;
             taken += r != 0;
         }
         if (all && taken == n && (!msg || msg())) {
-            for (uint32_t k = 0; k < n; k++) try_take(c, ld(c, arr + 4 * k, 4));
-            return 0;
+            int ok = 1;
+            for (uint32_t k = 0; k < n; k++) {
+                if (!try_take(c, ld(c, arr + 4 * k, 4))) {
+                    for (uint32_t j = 0; j < k; j++) untake(ld(c, arr + 4 * j, 4));
+                    ok = 0;
+                    break;
+                }
+            }
+            if (ok) return 0;
+            continue;
         }
         if (!all && msg && msg()) return n;
         if (ms == 0 || (dl && now_us() >= dl)) return WAIT_TIMEOUT;
         uint64_t cap = dl;
         for (uint32_t k = 0; k < n; k++)
-            if (!all || !ready(c, ld(c, arr + 4 * k, 4))) cap = timer_cap(cap, ld(c, arr + 4 * k, 4));
+            if (!GONE(k) && (!all || !ready(c, ld(c, arr + 4 * k, 4)))) cap = timer_cap(cap, ld(c, arr + 4 * k, 4));
         if (msg) { uint64_t slice = now_us() + 1000; if (!cap || slice < cap) cap = slice; }    // input arrives unannounced
         else if (all && ms == INFINITE && nthreads == 0 && !cap) { rn_halt(c, "WaitForMultipleObjects(all, INFINITE) with no other thread"); return 0; }
         uint64_t hks[64];
-        int nk = 0;
+        Handle *sync_hs[64];
+        uint32_t sync_at[64];
+        int nk = 0, ns = 0;
         for (uint32_t k = 0; k < n && k < 64; k++) {
-            Handle *hp = get_handle(ld(c, arr + 4 * k, 4));
-            if (hp) hks[nk++] = WKEY_H(hp);
+            Handle *hp = GONE(k) ? NULL : get_handle(ld(c, arr + 4 * k, 4));
+            if (hp) {
+                hks[nk++] = WKEY_H(hp);
+                if (hp->kind == H_EVENT || hp->kind == H_SEMAPHORE) {
+                    atomic_fetch_add_explicit(&hp->gm_waiters, 1u, memory_order_seq_cst);
+                    sync_at[ns] = k; sync_hs[ns++] = hp;
+                }
+            }
         }
-        for (uint32_t k = 0; k < n && !all; k++) blocked_add(ld(c, arr + 4 * k, 4), 1);
-        wait_change_keys(cap, hks, nk, all);
-        for (uint32_t k = 0; k < n && !all; k++) blocked_add(ld(c, arr + 4 * k, 4), -1);
+        // Re-check after seq_cst gm_waiters++ so lock-free SetEvent/ReleaseSemaphore cannot lose a wakeup.
+        int recheck = 0;
+        if (ns > 0) {
+            if (all) {
+                uint32_t rdy = 0;
+                for (uint32_t k = 0; k < n; k++) rdy += ready(c, ld(c, arr + 4 * k, 4)) > 0;
+                if (rdy == n && (!msg || msg())) recheck = 1;
+            } else {
+                for (int k = 0; k < ns; k++) if (sync_ready(sync_hs[k])) { recheck = 1; break; }
+            }
+        }
+        if (!recheck) {
+            for (uint32_t k = 0; k < n && !all; k++) if (!GONE(k)) blocked_add(ld(c, arr + 4 * k, 4), 1);
+            wait_change_keys(cap, hks, nk, all);
+            for (uint32_t k = 0; k < n && !all; k++) if (!GONE(k)) blocked_add(ld(c, arr + 4 * k, 4), -1);
+        }
+        for (int k = 0; k < ns; k++)
+            if (handle_birth(ld(c, arr + 4 * sync_at[k], 4)) == born[sync_at[k]]) atomic_fetch_sub_explicit(&sync_hs[k]->gm_waiters, 1u, memory_order_relaxed);
     }
+#undef GONE
 }
 static uint32_t WaitForMultipleObjects_(Ctx *c) { win32_clock_sync(); return threads_wait(c, ARG(0), ARG(1), ARG(2) != 0, ARG(3), NULL); }
 static uint32_t Sleep_(Ctx *c) {
@@ -1009,20 +1387,26 @@ static uint32_t Sleep_(Ctx *c) {
     int rn_vclock(void); void rn_vclock_add(uint64_t);
     uint32_t park = 0;
     if (!ms && c && !rn_vclock() && !rn_ffwd_on()) park = yield_backoff(ld(c, c->r[ESP], 4));
+    int stuck = rn_hl_held && (ms || park);
+    if (stuck) park_stuck(1);
     gil_release();
     if (__builtin_expect(rn_prof_va_on, 0)) rn_prof_va_idle(1);
     if (rn_vclock()) { rn_vclock_add((uint64_t)ms * 1000); sched_yield(); }   // RN_VCLOCK: virtual time passes, no real sleep
+#ifdef __EMSCRIPTEN__
+    else if (ms && ms <= 2 && !rn_ffwd_on() && host_coarse_timer()) host_park_us(ms * 1000);
+#endif
     else if (ms && rn_ffwd_on())                // RN_FFWD_UNTIL_S: until ms of guest time passed, in slices of 1 ms or less
         for (uint64_t dl = now_us() + (uint64_t)ms * 1000, t; (t = now_us()) < dl;) {
             struct timespec ts = {0, (long)(dl - t < 1000 ? dl - t : 1000) * 1000L};
             nanosleep(&ts, NULL);
         }
     else if (ms) { struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L}; nanosleep(&ts, NULL); }
-    else if (park) host_park_us(park);
+    else if (park) host_nap(park);
     else sched_yield();
     if (__builtin_expect(rn_prof_va_on, 0)) rn_prof_va_idle(0);
     if (is_main) rn_telem.idle_main_ms += (double)(now_us() - t0) / 1000;
     gil_acquire();
+    if (stuck) park_stuck(-1);
     return 0;
 }
 static uint32_t SleepEx_(Ctx *c) { Sleep_(c); return 0; }
@@ -1049,8 +1433,9 @@ static uint32_t create_event(Ctx *c, const char *name) {
     }
     h = new_handle(H_EVENT);
     if (!h) { set_error(c, 8); return 0; }
-    get_handle(h)->manual = ARG(1) != 0;
-    get_handle(h)->signaled = ARG(2) != 0;
+    Handle *eh = get_handle(h);
+    eh->manual = ARG(1) != 0;
+    atomic_store_explicit(&eh->sync_state, ARG(2) != 0 ? 1u : 0u, memory_order_release);
     if (name) named_add(name, H_EVENT, h);
     set_error(c, 0);
     return h;
@@ -1085,8 +1470,9 @@ static uint32_t CreateSemaphoreA_(Ctx *c) {
     }
     h = new_handle(H_SEMAPHORE);
     if (!h) { set_error(c, 8); return 0; }
-    get_handle(h)->count = init;
-    get_handle(h)->owner = max;
+    Handle *sh = get_handle(h);
+    sh->owner = max;
+    atomic_store_explicit(&sh->sync_state, init, memory_order_release);
     if (name) named_add(G(name), H_SEMAPHORE, h);
     set_error(c, 0);
     return h;
@@ -1094,16 +1480,15 @@ static uint32_t CreateSemaphoreA_(Ctx *c) {
 static uint32_t ReleaseSemaphore_(Ctx *c) {
     Handle *h = get_handle(ARG(0));
     if (!h || h->kind != H_SEMAPHORE) { set_error(c, 6); return 0; }
-    if ((int32_t)ARG(1) <= 0 || h->count + ARG(1) > h->owner) { set_error(c, 298); return 0; }   // ERROR_TOO_MANY_POSTS
-    if (ARG(2)) st(c, ARG(2), h->count, 4);
-    h->count += ARG(1);
-    notify_target(WKEY_H(h), (int)ARG(1));
+    uint32_t prev = 0;
+    if (!sync_sem_release(h, ARG(1), &prev)) { set_error(c, 298); return 0; }   // ERROR_TOO_MANY_POSTS
+    if (ARG(2)) st(c, ARG(2), prev, 4);
     return 1;
 }
 static uint32_t SwitchToThread_(Ctx *c) {
     uint32_t park = c ? yield_backoff(ld(c, c->r[ESP], 4)) : 0;
-    if (rn_par && !rn_hl_held) { if (park) host_park_us(park); else sched_yield(); return 1; }
-    gil_release(); if (park) host_park_us(park); else sched_yield(); gil_acquire(); return 1;
+    if (rn_par && !rn_hl_held) { if (park) host_nap(park); else sched_yield(); return 1; }
+    gil_release(); if (park) host_nap(park); else sched_yield(); gil_acquire(); return 1;
 }
 
 // rn_par: Interlocked* on guest memory are hardware atomics, so they stay atomic against lifted lock-prefixed code
@@ -1172,18 +1557,31 @@ static uint32_t SetThreadAffinityMask_(Ctx *c) {
 static uint32_t SetEvent_(Ctx *c) {
     Handle *h = get_handle(ARG(0));
     if (!h || h->kind != H_EVENT) { set_error(c, 6); return 0; }
-    h->signaled = 1;
-    notify_target(WKEY_H(h), h->manual ? 1024 : 1);
+    sync_event_signal(h);
     return 1;
 }
 static uint32_t ResetEvent_(Ctx *c) {
     Handle *h = get_handle(ARG(0));
     if (!h || h->kind != H_EVENT) { set_error(c, 6); return 0; }
-    h->signaled = 0;
+    sync_event_reset(h);
     return 1;
 }
 void threads_close_handle(uint32_t h) {
     Handle *x = get_handle(h);
+    if (x && (x->kind == H_EVENT || x->kind == H_SEMAPHORE)) {
+        // Dead-waiter cleanup: mark closing, bump generation, wake all futex + gm waiters,
+        // and drain sync_waiters to 0 before close_object sets kind = H_FREE for reuse.
+        atomic_store_explicit(&x->sync_closing, 1u, memory_order_seq_cst);
+        atomic_fetch_add_explicit(&x->sync_gen, 1u, memory_order_seq_cst);
+        atomic_store_explicit(&x->sync_state, SYNC_CLOSING_VAL, memory_order_seq_cst);
+        h_futex_wake(&x->sync_state, 0x7fffffff);
+        if (atomic_load_explicit(&x->gm_waiters, memory_order_seq_cst) > 0u)
+            notify_target(WKEY_H(x), 1024);
+        while (atomic_load_explicit(&x->sync_waiters, memory_order_acquire) > 0u) {
+            h_futex_wake(&x->sync_state, 0x7fffffff);
+            sched_yield();
+        }
+    }
     if (x && (x->kind == H_IOCP || x->kind == H_TIMER)) { threads_close_port(h); return; }
     if (x && x->kind == H_THREAD && x->thread) {
         if (x->thread->refs > 0) x->thread->refs--;
@@ -1377,7 +1775,12 @@ int threads_check_stacks(void) {
     return ok;
 }
 int threads_index(struct Thread *t) { for (int k = 0; k < nthreads; k++) if (threads[k] == t) return k + 1; return 0; }
-int threads_self_index(void) { static __thread int idx = -1; if (idx < 0) idx = self ? threads_index(self) : 0; return idx; }
+int threads_self_index(void) {              // cached per guest thread: a carrier (host/park.inc) runs several
+    static __thread Thread *of;
+    static __thread int idx;
+    if (of != self) { of = self; idx = self ? threads_index(self) : 0; }
+    return idx;
+}
 struct Thread *threads_at(int k1) { return k1 > 0 && k1 <= nthreads ? threads[k1 - 1] : NULL; }
 // When a guest thread saved (it called Present), the main thread re-issues the API it waits in, as a resumed thread does.
 static uint32_t main_resume_api;
@@ -1394,10 +1797,11 @@ static void snap_regs(const char *what, uint32_t tid, Ctx *c) {
 }
 int threads_snap_save(FILE *f) {
     uint32_t sz = sizeof(Thread), np = 0, main_api = 0, in = 0, cb = 0;
+    int say = !snap_is_epoch();      // the session log commits every 30 s in play: these lines stopped the game 10 ms each time
     if (self) {
         dispatch_thread_state(0xc, &main_api, &in, &cb);
-        rn_log("snap: main thread resumes by %s (%s), guest return addresses:", dispatch_api_name(main_api), in == 2 ? "queued" : "blocked");
-        rn_backtrace(g_ctx);
+        if (say) rn_log("snap: main thread resumes by %s (%s), guest return addresses:", dispatch_api_name(main_api), in == 2 ? "queued" : "blocked");
+        if (say) rn_backtrace(g_ctx);
     }
     SNAP_W(f, sz); SNAP_W(f, main_api); SNAP_W(f, nthreads); SNAP_W(f, next_tid); SNAP_W(f, next_timer_id); SNAP_W(f, main_affinity);
     SNAP_W(f, named); SNAP_W(f, timers); SNAP_W(f, assoc);
@@ -1407,19 +1811,19 @@ int threads_snap_save(FILE *f) {
     for (int k = 0; k < nthreads; k++) {
         Thread t = *threads[k];
         uint32_t api = 0, in = 0, cb = 0;
-        rn_log("snap: record %d thread %x state %d timer %d refs %u stack %08x+%x teb %08x", k, t.id, t.state, t.is_timer, (unsigned)t.refs,
+        if (say) rn_log("snap: record %d thread %x state %d timer %d refs %u stack %08x+%x teb %08x", k, t.id, t.state, t.is_timer, (unsigned)t.refs,
                t.stack_base, t.stack_size, t.teb);
         t.resume_kind = 0;
         if (threads[k] == self) {
             t.resume_kind = 4;
-            rn_log("snap: thread %x (the caller) runs on from Present at %08x, guest return addresses:", t.id, t.ctx.ret);
-            rn_backtrace(&t.ctx);
+            if (say) rn_log("snap: thread %x (the caller) runs on from Present at %08x, guest return addresses:", t.id, t.ctx.ret);
+            if (say) rn_backtrace(&t.ctx);
         } else if (t.state == T_RUNNING && !t.is_timer) {
             dispatch_thread_state(t.id, &api, &in, &cb);
             t.resume_kind = 1; t.resume_api = api;
-            rn_log("snap: thread %x resumes by %s (%s), guest return addresses:", t.id, dispatch_api_name(api), in == 2 ? "queued" : "blocked");
-            rn_backtrace(&t.ctx);
-            snap_regs("saved", t.id, &t.ctx);
+            if (say) rn_log("snap: thread %x resumes by %s (%s), guest return addresses:", t.id, dispatch_api_name(api), in == 2 ? "queued" : "blocked");
+            if (say) rn_backtrace(&t.ctx);
+            if (say) snap_regs("saved", t.id, &t.ctx);
         } else if (t.is_timer && t.state == T_RUNNING) t.resume_kind = 2;
         else if (t.is_timer && t.state == T_PARKED) t.resume_kind = 3;
         fwrite(&t, sizeof t, 1, f);
@@ -1448,6 +1852,23 @@ int threads_snap_load(FILE *f, Ctx *c) {
     snap_restored = 1;
     return 1;
 }
+// The rest of a thread that has no host frames below its last API: the continuation at each return address, then its end.
+// Entered and left without the host lock under rn_par.
+static void resume_rest(Thread *t, Ctx *c, uint32_t base) {
+    while (!c->halt && !c->skipped && c->ret != base) rn_resume(c, c->ret);
+    if (rn_par) gil_acquire();
+    dispatch_callback_depth(c, -1);
+    if (c->halt) rn_stop(c);
+    t->phase = 2;
+    thread_detach(c);
+    if (c->halt) rn_stop(c);
+    t->exit_code = c->r[EAX];
+    t->state = T_DONE;
+    dispatch_thread_exit(t->id);
+    notify();
+    gil_release();
+}
+#include "park.inc"
 // A restored guest thread issues the API it was in again, then runs the continuation at each return address of its
 // guest stack until its thread proc returns to the call_guest of run().
 static void *resume_run(void *arg) {
@@ -1462,22 +1883,9 @@ static void *resume_run(void *arg) {
     // lock of the main thread (0x100b27b0) held it forever while the main thread came back from SetEvent and waited for it.
     if (rn_par) gil_release();
     if (t->resume_kind == 1) rn_host_call(c, HOST_BASE + 16u * t->resume_api);   // 4: back from Present, nothing to re-issue
-    for (int n = 0; !c->halt && !c->skipped && c->ret != base; n++) {
-        if (n < 4) snap_regs("continue", t->id, c);
-        rn_resume(c, c->ret);
-    }
-    if (rn_par) gil_acquire();
-    dispatch_callback_depth(c, -1);
-    if (c->halt) rn_stop(c);
-    t->phase = 2;
-    thread_detach(c);
-    if (c->halt) rn_stop(c);
-    t->exit_code = c->r[EAX];
-    t->state = T_DONE;
-    dispatch_thread_exit(t->id);
-    notify();
-    gil_release();
-    rn_threads_live(-1, "guest");
+    for (int n = 0; n < 4 && !c->halt && !c->skipped && c->ret != base; n++) { snap_regs("continue", t->id, c); rn_resume(c, c->ret); }
+    resume_rest(t, c, base);
+    if (!on_carrier) rn_threads_live(-1, "guest");
     return NULL;
 }
 static void *resume_timer(void *arg) {
@@ -1497,7 +1905,65 @@ void threads_snap_start(void) {
         Thread *t = threads[k];
         int kind = t->resume_kind;
         t->resume_kind = 0;
-        if (kind == 1 || kind == 4) { t->resume_kind = kind; start_fn(t, resume_run); }
+        if (kind == 1 || kind == 4) { t->resume_kind = kind; if (!park_start(t, PM_SNAP)) start_fn(t, resume_run); }
         else if (kind) { t->resume_kind = kind; start_fn(t, resume_timer); }
     }
 }
+
+#ifdef __EMSCRIPTEN__
+// One line per live guest thread: id, entry, the engine's thread object (0x18163a0 only: name at +0x14, Run = vtable slot 1 of [+8],
+// pause between two Runs at +0xac in ms, state +0x44), then `return address:waits:blocked ms`.
+EMSCRIPTEN_KEEPALIVE uint32_t rn_thread_census(void) {
+    static char out[16384];
+    size_t at = 0;
+    out[0] = 0;
+    for (int k = 0; k < nthreads && at < sizeof out - 600; k++) {
+        Thread *t = threads[k];
+        if (!t || t->state == T_DONE) continue;
+        Ctx *c = &t->ctx;
+        at += (size_t)snprintf(out + at, sizeof out - at, "%x %08x(%08x)", t->id, t->start, t->param);
+        if (t->start == 0x018163a0u && t->param > LOW && t->param < c->memsz - 0x100u) {
+            uint32_t o = t->param, run = ld(c, o + 8, 4), nm = ld(c, o + 0x28, 4) < 16 ? o + 0x14 : ld(c, o + 0x14, 4);
+            run = run > LOW && run < c->memsz - 8u ? ld(c, run, 4) : 0; run = run > LOW && run < c->memsz - 8u ? ld(c, run + 4u, 4) : 0;
+            at += (size_t)snprintf(out + at, sizeof out - at, " '%.40s' run %08x every %d state %d", nm > LOW && nm < c->memsz - 64u ? (char *)c->mem + nm : "?", run, (int)ld(c, o + 0xac, 4), (int)ld(c, o + 0x44, 4));
+        }
+        for (int j = 0; j < 6 && tc_site[k][j].n; j++)
+            at += (size_t)snprintf(out + at, sizeof out - at, " %08x:%u:%u", tc_site[k][j].ra, tc_site[k][j].n, (uint32_t)(tc_site[k][j].us / 1000));
+        at += (size_t)snprintf(out + at, sizeof out - at, "\n");
+    }
+    return (uint32_t)(uintptr_t)out;
+}
+// Where every guest thread stands, for a game that stopped moving (web/snap.js), in the 200 characters a field report keeps:
+// `thread, what it does, API by its capitals @ return address (first argument)`: ! queued for the host lock, ~ in the game's own code,
+// : asleep inside the API. The main thread first, then who queues, who runs, who waits for a critical section (its owner after /), then the rest.
+// Read without the lock, by the page: whoever holds the lock may be why we ask.
+static size_t where_one(char *out, size_t cap, Ctx *c, uint32_t id, int pass) {
+    uint32_t api = 0, in = 0, cb = 0, sp = c->r[ESP];
+    if (!dispatch_thread_state(id, &api, &in, &cb)) return 0;
+    const char *n = dispatch_api_name(api);
+    int cs = !strcmp(n, "EnterCriticalSection"), rank = in == 2 ? 1 : !in ? 2 : cs ? 3 : 4;
+    if (pass && rank != pass) return 0;
+    int ok = (uint64_t)sp + 8 <= c->memsz;
+    uint32_t ra = in && ok ? ld(c, sp, 4) : 0, arg = in && ok ? ld(c, sp + 4, 4) : 0, owner = cs && in && arg && (uint64_t)arg + 24 <= c->memsz ? ld(c, arg + 12, 4) : 0;
+    char s[16]; int k = 0;
+    for (; *n && k < 15; n++) if ((*n >= 'A' && *n <= 'Z') || (*n >= '0' && *n <= '9')) s[k++] = *n;
+    s[k] = 0;
+    char one[80];
+    int w = !in ? snprintf(one, sizeof one, "%x~%s ", id, s) : owner ? snprintf(one, sizeof one, "%x%c%s@%x(%x/%x) ", id, in == 2 ? '!' : ':', s, ra, arg, owner)
+                                                              : snprintf(one, sizeof one, "%x%c%s@%x(%x) ", id, in == 2 ? '!' : ':', s, ra, arg);
+    if (w <= 0 || (size_t)w >= cap) return 0;
+    memcpy(out, one, (size_t)w + 1);
+    return (size_t)w;
+}
+EMSCRIPTEN_KEEPALIVE uint32_t rn_where(void) {
+    static char out[200];
+    out[0] = 0;
+    size_t at = g_ctx ? where_one(out, sizeof out, g_ctx, 0xc, 0) : 0;
+    for (int pass = 1; pass <= 4; pass++)
+        for (int k = 0; k < nthreads; k++) {
+            Thread *t = threads[k];
+            if (t && t->state == T_RUNNING && !t->is_timer) at += where_one(out + at, sizeof out - at, &t->ctx, t->id, pass);
+        }
+    return (uint32_t)(uintptr_t)out;
+}
+#endif

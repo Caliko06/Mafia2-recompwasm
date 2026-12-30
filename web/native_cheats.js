@@ -5,7 +5,7 @@
 //   the engine's own `mov byte [ecx+0x2c],1; ret`, so a choice is a byte the page reads. No WASM change.
 // Everything lives in the zero tail of the image's last page: inside guest memory, so snapshots (Quick Resume) carry it.
 (() => {
-  const REG = 0x1cc2dc0, CAVE = 0x1d5c890, END = 0x1d5d000, VIS = 0x195e6c8, VIS_ORIG = 0x9015e0, GAME = 0x1ab2838, MAGIC = 0x31544843;
+  const REG = 0x1cc2dc0, CAVE = 0x1d5c890, END = 0x1d5d000, VIS = 0x195e6c8, GAME = 0x1ab2838, MAGIC = 0x31544843;
   const OBJ = 0x30, CAP = 34;                         // cheat object bytes; name buffer in characters, terminator included
   const SLOT = OBJ + 12 + 12 + CAP * 2, FIRST = CAVE + 0x20, MAX = Math.floor((END - FIRST) / SLOT);
   const rows = globalThis.rnNativeRows; if (!rows?.length) return; let off = false, ready = false;
@@ -32,8 +32,14 @@
       w(n, i + 1 < rows.length ? at(i + 1) + OBJ : head); w(n + 4, i ? at(i - 1) + OBJ : head); w(n + 8, o);
     });
     w(CAVE, MAGIC);
-    w(head + 4, at(rows.length - 1) + OBJ); w(head, at(0) + OBJ);          // published last, with one aligned store
     return true;
+  }
+  // Listed only during a game. The main menu's EXIT runs the registry's destructor (0xf12820 -> 0xb50cf0), which hands every
+  // node to free(): ours never came from malloc, so the CRT aborts (40000015 at 01564085, 88 of 233 field stops on 2026-12-23).
+  function list(v, on) {
+    const head = v.getUint32(REG + 8, true); if (!head) return;            // already destroyed
+    const first = on ? at(0) + OBJ : head; if (v.getUint32(head, true) === first) return;
+    v.setUint32(head + 4, on ? at(rows.length - 1) + OBJ : head, true); v.setUint32(head, first, true);   // published last, with one aligned store
   }
   if (rows.length > MAX) throw Error(`native cheats: ${rows.length} rows, room for ${MAX}`);
   (function tick() {
@@ -41,9 +47,11 @@
     const M = globalThis.rnModule, v = mem(); if (off || !v || !M._rn_telem_addr) return;
     if (!ready && v.getUint32((M._rn_telem_addr() >>> 0) + 80, true) < 3) return;   // presents, as web/snap.js: before that a restore is still filling memory
     if (!ready && !(ready = build(v))) return;
-    // The pause button and Load Chapter share menu.visibility 145, whose host hook writes "Load Chapter": only the main menu wants it.
-    const g = v.getUint32(GAME, true), inGame = g && v.getUint32(g + 0x8c, true) === 1, want = inGame ? VIS_ORIG : v.getUint32(CAVE + 12, true);
+    // host/chapter.inc writes "Load Chapter" and shows the Feedback row from this slot; pages before 2026-12-29 took it out during a game.
+    const g = v.getUint32(GAME, true), inGame = g && v.getUint32(g + 0x8c, true) === 1, want = v.getUint32(CAVE + 12, true);
     if (want && v.getUint32(VIS, true) !== want) v.setUint32(VIS, want, true);
+    if (v.getUint8(CAVE + 0x1c)) { v.setUint8(CAVE + 0x1c, 0); globalThis.rnFeedback?.open(); }
+    list(v, inGame);
     rows.forEach((r, i) => { const f = at(i) + 0x2c; if (v.getUint8(f)) { v.setUint8(f, 0); Promise.resolve(r.run()).then(() => rows.forEach((x, k) => name(v, k, x.text()))); } });
   })();
   const refresh = () => { const v = mem(); if (ready && v) rows.forEach((r, i) => name(v, i, r.text())); };

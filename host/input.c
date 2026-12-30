@@ -287,6 +287,7 @@ void input_gamepad_inject(uint32_t idx, int connected, uint16_t buttons, uint8_t
     }
 }
 
+
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 EMSCRIPTEN_KEEPALIVE uint32_t rn_input_ring(void) { return (uint32_t)(uintptr_t)ring; }

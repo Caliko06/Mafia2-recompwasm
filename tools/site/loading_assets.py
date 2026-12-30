@@ -9,7 +9,7 @@
   quotes.json   TextDatabase 00_72_02_*: the game's own loading quotes (the testimony of the first game's lead)
   python3 tools/site/loading_assets.py <game dir> -o <out dir>
 The output is game data: it goes to R2 ui/, never into git."""
-import argparse, json, re, struct, subprocess, sys, tempfile, zlib
+import argparse, base64, json, re, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))

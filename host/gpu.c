@@ -67,12 +67,13 @@ static uint32_t serial;
 uint32_t gpu_serial(void) { return serial; }
 
 // ---- interning: chained hash of word keys -> dense ids, with a reverse index object -> ids for gpu_tab_kill --------
-typedef struct { uint32_t hash, off, len, nref, next, live; } TabE;
+typedef struct { uint32_t hash, off, len, nref, next, live, used; } TabE;
 struct GpuTab {
     uint32_t *pool, npool, cpool, dead;     // key words then ref words of every entry
     TabE *e; uint32_t ne, ce;               // entry id = index (0 unused)
     uint32_t *head, nb, live;               // buckets (power of two)
     uint32_t *freeid, nfree, cfree;
+    uint32_t now, hand;                     // gpu_tab_sweep: frame number and the next entry to look at
     uint32_t **rl, *rn, *rc;                // per object id: entry ids that named it (may hold stale ids)
     uint32_t fast_id[256];                  // direct-mapped (hash & 255) -> entry id L1 cache
 };
@@ -163,7 +164,7 @@ uint32_t gpu_tab_get(GpuTab *t, const uint32_t *key, uint32_t n, const uint32_t 
     t->e = grow(t->e, &t->ce, t->ne, sizeof *t->e);
     t->pool = grow(t->pool, &t->cpool, t->npool + n + nrefs, 4);
     TabE *e = &t->e[id];
-    e->hash = h; e->off = t->npool; e->len = n; e->nref = nrefs; e->live = 1;
+    e->hash = h; e->off = t->npool; e->len = n; e->nref = nrefs; e->live = 1; e->used = t->now;
     memcpy(t->pool + t->npool, key, 4u * n); memcpy(t->pool + t->npool + n, refs, 4u * nrefs);
     t->npool += n + nrefs;
     uint32_t b = h & (t->nb - 1);
@@ -198,6 +199,25 @@ void gpu_tab_free(GpuTab *t) {
     for (uint32_t k = 0; k <= GPU_MAXID; k++) free(t->rl[k]);
     free(t->rl); free(t->rn); free(t->rc); free(t->pool); free(t->e); free(t->head); free(t->freeid); free(t);
 }
+static void tab_drop(GpuTab *t, uint32_t id, void (*drop)(uint32_t id)) {
+    TabE *e = &t->e[id];
+    uint32_t *pp = &t->head[e->hash & (t->nb - 1)];
+    while (*pp != id) pp = &t->e[*pp].next;
+    *pp = e->next;
+    if (t->fast_id[e->hash & 255u] == id) t->fast_id[e->hash & 255u] = 0;
+    e->live = 0; t->live--; t->dead += e->len + e->nref;
+    t->freeid = grow(t->freeid, &t->cfree, t->nfree + 1, 4);
+    t->freeid[t->nfree++] = id;
+    drop(id);
+}
+void gpu_tab_touch(GpuTab *t, uint32_t id) { t->e[id].used = t->now; }
+void gpu_tab_sweep(GpuTab *t, uint32_t idle, uint32_t look, void (*drop)(uint32_t id)) {
+    t->now++;
+    for (; look && t->ne > 1; look--) {
+        if (++t->hand >= t->ne) t->hand = 1;
+        if (t->e[t->hand].live && t->now - t->e[t->hand].used > idle) tab_drop(t, t->hand, drop);
+    }
+}
 void gpu_tab_kill(GpuTab *t, uint32_t obj, void (*drop)(uint32_t id)) {
     if (!obj || obj > GPU_MAXID) return;
     for (uint32_t k = 0; k < t->rn[obj]; k++) {
@@ -206,14 +226,7 @@ void gpu_tab_kill(GpuTab *t, uint32_t obj, void (*drop)(uint32_t id)) {
         TabE *e = &t->e[id];
         for (uint32_t r = 0; r < e->nref && !hit; r++) hit = t->pool[e->off + e->len + r] == obj;
         if (!hit) continue;                                   // a reused id that no longer names obj
-        uint32_t *pp = &t->head[e->hash & (t->nb - 1)];
-        while (*pp != id) pp = &t->e[*pp].next;
-        *pp = e->next;
-        if (t->fast_id[e->hash & 255u] == id) t->fast_id[e->hash & 255u] = 0;
-        e->live = 0; t->live--; t->dead += e->len + e->nref;
-        t->freeid = grow(t->freeid, &t->cfree, t->nfree + 1, 4);
-        t->freeid[t->nfree++] = id;
-        drop(id);
+        tab_drop(t, id, drop);
     }
     t->rn[obj] = 0;
 }
@@ -227,17 +240,21 @@ int gpu_full(void) {
 
 // A readback: queued, sent at once (the caller has a free slot: gpu_wait_slot), then gpu_wait_read.
 static uint32_t reads_sent;
-void gpu_read(uint32_t id, uint32_t level, uint32_t layer, uint32_t w, uint32_t h, uint32_t pitch, void *dst) {
+void gpu_read_q(uint32_t id, uint32_t level, uint32_t layer, uint32_t w, uint32_t h, uint32_t pitch, void *dst) {
     uint64_t p = (uint64_t)(uintptr_t)dst;
     uint32_t a[8] = {id, level, layer, w, h, pitch, (uint32_t)p, (uint32_t)(p >> 32)};
     gpu_cmd(GPU_READ, 8, a);
     reads_sent++;
+}
+void gpu_read(uint32_t id, uint32_t level, uint32_t layer, uint32_t w, uint32_t h, uint32_t pitch, void *dst) {
+    gpu_read_q(id, level, layer, w, h, pitch, dst);
     gpu_submit(0);
 }
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #include <emscripten/threading.h>
+#include "deadline.h"
 
 #ifdef RING_TEST
 // tools/gpu/ring_test.c: natively the arenas live above 4 GiB, so packet pointers travel as registry indexes.
@@ -255,6 +272,7 @@ void *gpu_test_ptr(uint32_t v) { return v ? ring_ptrs[v - 1] : NULL; }
 #define PKPTR(p) ((uint32_t)(uintptr_t)(p))
 #endif
 static GpuBox box = {.abi = GPU_ABI};
+uint32_t gpu_display_us(void) { return __atomic_load_n(&box.period_us, __ATOMIC_RELAXED); }
 #ifdef __EMSCRIPTEN__
 // The last `done` a game thread read. `done` only grows, so while this already shows a free slot the page's line is not
 // touched.
@@ -288,34 +306,10 @@ void gpu_set_shot(const char *path) { (void)path; }
 void gpu_set_dump(const char *path) { (void)path; }
 void gpu_set_oracle(int on) { (void)on; }
 
-// RN_PKSTAT=1: per-frame packet bytes per arena every 600 presents, and what the uni arena would hold under other
-// layouts (counted by host/d3d9.c behind gpu_pkstat_on): exact 16-byte blocks, VS vs PS, 256-register blocks, blocks
-// clamped to the highest register the game wrote, and only the dirty 16-register groups. Bench, M4, 2026-12-13:
-// uni 1.4-3.0 MB/frame, exact-16 -9.5%, clamp-to-written -0.5%, dirty groups only ~30% of it (3.2x less).
-int gpu_pkstat_on;
-uint64_t gpu_stat_uni_dupg, gpu_stat_uni_pack, gpu_stat_uni_k[2], gpu_stat_uni_rel, gpu_stat_uni_hw, gpu_stat_uni_delta;
-static void pkstat(const Arena *a, int present) {
-    static uint64_t s[A_N], np, npk;
-    static int init;
-    if (!init) { const char *e = getenv("RN_PKSTAT"); gpu_pkstat_on = e && *e == '1'; init = 1; }
-    if (!gpu_pkstat_on) return;
-    for (int k = 0; k < A_N; k++) s[k] += a[k].n;
-    npk++;
-    if (present && ++np == 600) {
-        fprintf(stderr, "pkstat %llu presents %llu packets: per frame cmd %.0f vtx %.0f idx %.0f uni %.0f (exact-16 %.0f; vs %.0f ps %.0f; "
-               "256-reg blocks %.0f; clamped to written %.0f; dirty groups only %.0f; deduped groups %.0f) blob %.0f B\n",
-               (unsigned long long)np, (unsigned long long)npk, s[A_CMD] / 600.0, s[A_VTX] / 600.0, s[A_IDX] / 600.0,
-               s[A_UNI] / 600.0, gpu_stat_uni_pack / 600.0, gpu_stat_uni_k[0] / 600.0, gpu_stat_uni_k[1] / 600.0,
-               gpu_stat_uni_rel / 600.0, gpu_stat_uni_hw / 600.0, gpu_stat_uni_delta / 600.0, gpu_stat_uni_dupg / 600.0, s[A_BLOB] / 600.0);
-        memset(s, 0, sizeof s); np = npk = 0; gpu_stat_uni_pack = gpu_stat_uni_k[0] = gpu_stat_uni_k[1] = gpu_stat_uni_rel = gpu_stat_uni_hw = gpu_stat_uni_delta = gpu_stat_uni_dupg = 0;
-    }
-}
-
 void gpu_submit(int present) {
     if (at_packet_start) packet_check();      // an empty packet: no command has checked the slot it publishes into
     GpuPacket *p = &box.slot[box.seq % GPU_SLOTS];
     Arena *a = arena[cur];
-    pkstat(a, present);
     p->cmd = PKPTR(a[A_CMD].p); p->ncmd = a[A_CMD].n / 4;
     p->vtx = PKPTR(a[A_VTX].p); p->nvtx = a[A_VTX].n;
     p->idx = PKPTR(a[A_IDX].p); p->nidx = a[A_IDX].n;
@@ -337,7 +331,7 @@ static void page_wait(uint32_t *word, uint32_t v, double ms) {
         for (int k = 0; k < GPU_SPIN; k++)
             if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != v) return;
     __atomic_add_fetch(&box.w_wait, 1, __ATOMIC_SEQ_CST);
-    emscripten_futex_wait(word, v, ms);                     // returns at once if the word already changed
+    host_wait_change(word, v, ms);                           // returns at once if the word already changed
     __atomic_sub_fetch(&box.w_wait, 1, __ATOMIC_SEQ_CST);
 }
 int gpu_screen_free(void) {
@@ -378,6 +372,7 @@ void gpu_wait_read(void) {
 }
 uint32_t gpu_queries_done(void) { return __atomic_load_n(&box.queries, __ATOMIC_SEQ_CST); }
 uint32_t gpu_device_gen(void) { return __atomic_load_n(&box.device_gen, __ATOMIC_SEQ_CST); }
+int gpu_own_ready(void) { return (int)__atomic_load_n(&box.own_ready, __ATOMIC_ACQUIRE); }
 uint32_t gpu_wait_queries(uint32_t want, uint32_t us) {
     double until = emscripten_get_now() + us / 1000.0;
     for (;;) {
@@ -421,6 +416,7 @@ static int oracle = 1;
 void gpu_set_oracle(int on) { oracle = on; }
 uint32_t gpu_queries_done(void) { return queries_done; }
 uint32_t gpu_device_gen(void) { return 0; }
+int gpu_own_ready(void) { return 2; }
 uint32_t gpu_wait_queries(uint32_t want, uint32_t us) { (void)want; (void)us; return queries_done; }   // answered at submit
 
 static void img_free(uint32_t id) {

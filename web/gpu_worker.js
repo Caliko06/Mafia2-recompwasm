@@ -9,17 +9,44 @@
 // Falls back cleanly to main-thread startGpu() if OffscreenCanvas WebGPU is unavailable.
 
 // Graphics on the page thread, with the field numbers (web/rum.js) the worker would have collected.
-function startGpuOnPage(M, canvas, report, onFirst, opts) {
+async function startGpuOnPage(M, canvas, report, onFirst, opts = {}) {
   const rum = globalThis.rnRum?.hookGpu();
-  return startGpu(M, canvas, report, () => { onFirst?.(); rum?.first(); }, opts);
+  const gpuOpts = { ...opts };
+  const setFpsCap = prepareDynamicFps(gpuOpts);
+  let start = startGpu;
+  if (gpuOpts.backend === 'webgl2') {
+    if (typeof globalThis.startGpuGL !== 'function') {
+      await new Promise((res, rej) => {
+        const s = document.createElement('script');
+        s.src = gpuOpts.gpuUrl || 'gpu_gl.js';
+        s.onload = res;
+        s.onerror = () => rej(new Error('gpu_worker.js: failed to load ' + s.src));
+        document.head.append(s);
+      });
+    }
+    start = globalThis.startGpuGL;
+  }
+  const gpu = await start(M, canvas, report, () => { onFirst?.(); rum?.first(); }, gpuOpts);
+  gpu.setFpsCap = setFpsCap;
+  return gpu;
+}
+
+// startGpu shallow-copies its options. Keep the numeric cap readable through those copies
+// so the existing refresh-rate sampler picks up changes on its next window.
+function prepareDynamicFps(opts) {
+  if (!opts.thermalCap || typeof requestAnimationFrame !== 'function') return undefined;
+  let cap = opts.fps || 0;
+  opts.fps = { valueOf: () => cap };
+  return fps => { cap = fps; return true; };
 }
 
 async function startGpuWorker(M, canvas, report, onFirst, opts = {}) {
+  const isGl = opts.backend === 'webgl2';
   const canWorker = typeof Worker !== 'undefined' &&
     typeof SharedArrayBuffer !== 'undefined' &&
     M.HEAPU8.buffer instanceof SharedArrayBuffer &&
     typeof canvas?.transferControlToOffscreen === 'function' &&
-    typeof navigator !== 'undefined' && !!navigator.gpu;
+    (isGl ? typeof WebGL2RenderingContext !== 'undefined' : (typeof navigator !== 'undefined' && !!navigator.gpu));
   if (!canWorker) {
     if (opts.noFallback) throw new Error('gpu_worker.js: OffscreenCanvas WebGPU worker unavailable');
     report('gpu_worker.js: OffscreenCanvas WebGPU worker unavailable; falling back to main thread');
@@ -34,6 +61,8 @@ async function startGpuWorker(M, canvas, report, onFirst, opts = {}) {
     iv: paceIv,
     get n() { return Atomics.load(paceHdr, 0); },
     get shown() { return Atomics.load(paceHdr, 1); },
+    get repeats() { return Atomics.load(paceHdr, 2); },   // screen refreshes that showed the last picture again
+    get drops() { return Atomics.load(paceHdr, 3); },     // pictures replaced before any refresh showed them
   };
 
   // Keep a lightweight clone template in case worker WebGPU init fails after transferControlToOffscreen().
@@ -123,30 +152,37 @@ async function startGpuWorker(M, canvas, report, onFirst, opts = {}) {
         }
       }
     };
-    worker.onerror = e => {
+    // Capture runs before boot.js's fatal worker listener. A failed script load can be a
+    // non-cancelable Event. Only consume it while we can still switch to the page renderer.
+    worker.addEventListener('error', e => {
       const msg = e?.message || 'gpu_worker.js error';
       if (!settled) {
-        if (!opts.noFallback) e?.preventDefault?.();
+        if (!opts.noFallback) { e.preventDefault(); e.stopImmediatePropagation(); }
         settled = true;
         reject(new Error(msg));
       } else {
         report('STOP gpu_worker.js: ' + msg);
       }
-    };
+    }, true);
 
     const workerOpts = {
       pipelines: opts.pipelines,
       pipeCache: opts.pipeCache,
       pipeSeed: opts.pipeSeed,
-      pipeBudget: opts.pipeBudget,
+      sceneSeed: opts.sceneSeed, sceneGuess: opts.sceneGuess,
+      pipeBudget: opts.pipeBudget, bootHold: opts.bootHold,
+      pipeCompileMax: opts.pipeCompileMax,
       present: opts.present, pll: opts.pll, precise: opts.precise,
       jit: !!opts.jit, jitMargin: opts.jitMargin,
-      hz: opts.hz, fps: opts.fps,
+      hz: opts.hz, fps: opts.fps, adaptFps: opts.adaptFps, queueTrial: opts.queueTrial, mid: opts.mid,
+      toyotaShadows: opts.toyotaShadows, perf: opts.perf, thermalCap: opts.thermalCap,
       waitMode: opts.waitMode,
       reportStats: !!opts.reportStats,
       dry: !!opts.dry,
       bundle: opts.bundle, modBudget: opts.modBudget,
+      lazyTex: opts.lazyTex,
       aa: opts.aa, af: opts.af, compat: !!opts.compat,
+      backend: opts.backend, allowSoftware: !!opts.allowSoftware, glQueries: opts.glQueries,
       dumpUrl: opts.dumpUrl,
       feel: !!opts.feel,
       pageTimeOrigin: opts.pageTimeOrigin || 0,
@@ -181,7 +217,7 @@ async function startGpuWorker(M, canvas, report, onFirst, opts = {}) {
   }
   if (typeof window !== 'undefined') window.addEventListener('resize', onWinResize);
   sendSize();
-  report('gpu_worker.js: OffscreenCanvas WebGPU worker active');
+  report('gpu_worker.js: OffscreenCanvas ' + (isGl ? 'WebGL2' : 'WebGPU') + ' worker active');
 
   return {
     worker: true,
@@ -193,6 +229,9 @@ async function startGpuWorker(M, canvas, report, onFirst, opts = {}) {
     queries: () => rpc('queries'),
     workDone: () => rpc('workDone'),
     capture: () => rpc('capture'),
+    setFpsCap: fps => rpc('setFpsCap', fps),
+    setCpuPressure: hot => rpc('setCpuPressure', !!hot),
+    setScene: name => rpc('setScene', name),
     pipesExport: () => rpc('pipesExport'),
     seedExport: () => rpc('seedExport'),
     flushPipeCache: () => rpc('flushPipeCache'),
@@ -211,13 +250,19 @@ async function startGpuWorker(M, canvas, report, onFirst, opts = {}) {
 globalThis.startGpuWorker = startGpuWorker;
 
 if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
-  let gpu = null, gotCanvas = null, rum = null;
+  let gpu = null, gotCanvas = null, rum = null, setFpsCap;
   self.onmessage = async ({ data }) => {
     if (!data) return;
     if (data.type === 'init') {
       try {
-        try { importScripts(new URL('smaa_ace.js', new URL(data.gpuUrl || 'gpu.js', self.location.href)).href); } catch {}
+        importScripts('release.js');          // rnOwnName: where this release keeps its files
+        if (data.opts?.backend !== 'webgl2') {
+          try { importScripts(new URL('smaa_ace.js', new URL(data.gpuUrl || 'gpu.js', self.location.href)).href); } catch {}
+          try { importScripts(new URL('bc2etc_gpu.js', new URL(data.gpuUrl || 'gpu.js', self.location.href)).href); } catch {}
+        }
         try { importScripts('rum.js'); rum = rnRumGpu(s => self.postMessage({ type: 'rum', s })); } catch {}   // before gpu.js asks for a device
+        try { importScripts('epoch_read.js'); } catch {}         // the store keeps what the epoch log's commits name (openOwnStore)
+        if (data.opts?.backend !== 'webgl2') { try { importScripts('midframe.js'); } catch {} }   // pictures between two steps (light preset)
         importScripts(data.gpuUrl || 'gpu.js');
         if (data.opts?.dumpUrl) { importScripts('gpu_dump.js'); data.opts.onRawPacket = createGpuDumper(data.opts.dumpUrl); }
         if (data.opts?.dry) {
@@ -240,18 +285,20 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
             self.postMessage({ type: 'stats', pk: { ...pk }, errors: gpu ? gpu.errors() : 0, prewarming: gpu ? gpu.prewarming() : 0 });
           };
         }
+        const gpuOpts = {
+          ...data.opts,
+          paceSab: data.paceSab,
+          newCanvas: () => new Promise(ok => { gotCanvas = ok; self.postMessage({ type: 'canvas' }); }),
+          onAspect: (w, h) => self.postMessage({ type: 'aspect', w, h }),
+          onSettle: msg => self.postMessage({ ...msg, type: 'settle' }),
+        };
+        setFpsCap = prepareDynamicFps(gpuOpts);
         gpu = await startGpu(
           M,
           data.canvas,
           text => self.postMessage({ type: 'log', text }),
           () => { self.postMessage({ type: 'first' }); rum?.first(); },
-          {
-            ...data.opts,
-            paceSab: data.paceSab,
-            newCanvas: () => new Promise(ok => { gotCanvas = ok; self.postMessage({ type: 'canvas' }); }),
-            onAspect: (w, h) => self.postMessage({ type: 'aspect', w, h }),
-            onSettle: msg => self.postMessage({ ...msg, type: 'settle' }),
-          }
+          gpuOpts
         );
         self.postMessage({ type: 'ready' });
       } catch (e) {
@@ -272,6 +319,12 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
           const cap = await gpu.capture();
           if (cap) self.postMessage({ type: 'rpc_ok', id, value: cap }, [cap.rgba.buffer]);
           else self.postMessage({ type: 'rpc_ok', id, value: null });
+        } else if (cmd === 'setFpsCap') {
+          self.postMessage({ type: 'rpc_ok', id, value: setFpsCap?.(data.arg) ?? false });
+        } else if (cmd === 'setCpuPressure') {
+          self.postMessage({ type: 'rpc_ok', id, value: gpu.setCpuPressure?.(data.arg) ?? false });
+        } else if (cmd === 'setScene') {
+          self.postMessage({ type: 'rpc_ok', id, value: await gpu.setScene?.(data.arg) });
         } else if (cmd === 'seedExport') {
           self.postMessage({ type: 'rpc_ok', id, value: await gpu.seedExport() });
         } else if (cmd === 'pipesExport') {

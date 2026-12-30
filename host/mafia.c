@@ -90,14 +90,28 @@ static uint32_t shim_val(uint32_t a) {
     for (size_t k = 0; k < sizeof shim_globals / sizeof *shim_globals; k++) if (shim_globals[k].a == a) return shim_globals[k].v;
     return 0;   // unreachable: the generator refuses a slot whose global it does not know
 }
+// ISteamApps::4 GetCurrentGameLanguage (string 0x10037584): the player's language, by the names 0x44df80 compares with.
+static const char *steam_language(const char *otherwise) {
+    static const char *const by[][2] = {{"de", "German"}, {"fr", "French"}, {"it", "Italian"}, {"spa", "Spanish"}, {"pl", "Polish"},
+                                        {"cz", "Czech"}, {"ru", "Russian"}, {"en", "English"}};
+    const char *l = getenv("RN_LANG");
+    for (size_t k = 0; l && k < sizeof by / sizeof *by; k++) if (!strcmp(l, by[k][0])) return by[k][1];
+    return otherwise;
+}
 static uint32_t shim_str(Ctx *c, uint32_t a) {
     static uint32_t guest[sizeof shim_strings / sizeof *shim_strings];
     for (size_t k = 0; k < sizeof shim_strings / sizeof *shim_strings; k++) {
         if (shim_strings[k].a != a) continue;
         if (!guest[k]) {
-            uint32_t n = (uint32_t)strlen(shim_strings[k].s) + 1;
+            const char *t = a == 0x10037584u ? steam_language(shim_strings[k].s) : shim_strings[k].s;
+            // The options menu has a language row (gui-main.sds switchLanguage) that changes the language on the spot: 0x895d70 ->
+            // 0x866e80 -> 0x504ea0 mounts the other folder on /sds and loads its text. It shows when condition.IsLocalizationSwitch
+            // is true; its class (vtable 0x195f270) shares the always-false method 0x847260 (xor al,al; ret 4). 0x4066a0 is
+            // the program's own mov al,1; ret 4. Asked once, before any menu exists.
+            if (a == 0x10037584u && ld(c, 0x195f274, 4) == 0x847260) st(c, 0x195f274, 0x4066a0, 4);
+            uint32_t n = (uint32_t)strlen(t) + 1;
             guest[k] = guest_alloc(n);
-            memcpy(c->mem + guest[k], shim_strings[k].s, n);
+            memcpy(c->mem + guest[k], t, n);
         }
         return guest[k];
     }
@@ -252,7 +266,7 @@ typedef struct {
 
 static PhysxGpuRing physx_ring = { .ctrl = { 0x50584750, 1, 0, 0, 0, 0, 0, (int32_t)0xd0000000u, 64 << 20, PG_RING_CAP_N, PG_ENTRY_W * 4, 0, 0, 0, 0, 0 } };
 static uint32_t physx_sync_seq;
-static int physx_dirty, physx_sync_waiters;   // protected by the host lock, including across snapshot requests
+static int physx_dirty, physx_sync_waiters, physx_init_waiters;   // protected by the host lock, including across snapshot requests
 
 #ifdef __EMSCRIPTEN__
 EMSCRIPTEN_KEEPALIVE
@@ -274,26 +288,45 @@ static uint32_t physx_kernel_id(const char *name) {
     return 0;
 }
 
-static void physx_ring_wait_ready(void) {
+// Waiters cannot be snapshotted until they return to a resumable guest call.
+int physx_snap_starting(void) { return __atomic_load_n(&physx_init_waiters, __ATOMIC_ACQUIRE) != 0; }
+
+// Returns the state it saw: 1 ready, 2 failed.
+static int32_t physx_ring_wait_ready(void) {
 #ifdef __EMSCRIPTEN__
-    int32_t r = __atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE);
-    if (r != 0) return;
+    int32_t state = __atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE);
+    if (state != 0) return state;
     int held = !rn_par || rn_hl_held;
+    // Boot no longer waits for the kernels (web/boot.js), a cold D3D12 compiler needs 8-40 s for them, and a push that gives up
+    // is lost work. The worker or the page answers: 1 ready, 2 failed (the game goes on without GPU PhysX). Only a worker the
+    // browser killed says nothing: past the worker's own 150 s of retries it counts as failed.
+    __atomic_fetch_add(&physx_init_waiters, 1, __ATOMIC_ACQ_REL);
     if (held) gil_release();
-    for (int tries = 0; tries < 200; tries++) {
-        r = __atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE);
-        if (r != 0) break;
+    double until = emscripten_get_now() + 180000.0;
+    while ((state = __atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE)) == 0) {
+        if (emscripten_get_now() > until) {
+            int32_t zero = 0;
+            if (__atomic_compare_exchange_n(&physx_ring.ctrl[2], &zero, 2, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                fprintf(stderr, "physx-gpu: the worker said nothing for 180 s; going on without it\n");
+            continue;
+        }
         emscripten_futex_wait(&physx_ring.ctrl[2], 0, 50.0);
     }
     if (held) gil_acquire();
+    __atomic_fetch_sub(&physx_init_waiters, 1, __ATOMIC_ACQ_REL);
+    return __atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE);
+#else
+    return __atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE);
 #endif
 }
 
 static int physx_ring_push(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
                            uint32_t a3, uint32_t a4, uint32_t a5, uint32_t a6,
                            const uint8_t *arg_blob, uint32_t arg_bytes) {
-    if (op != PG_OP_SYNC) physx_ring_wait_ready();  // sync callers already checked readiness
-    if (__atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE) != 1) return 0;
+    // The game allocates its CUDA arena ~1 s after main, before the first picture: queued, not waited for. A worker that is
+    // still compiling keeps it; one that reopens a lost device drops what is queued, as it always did. Sync callers already checked.
+    int32_t state = op != PG_OP_SYNC && op != PG_OP_ALLOC ? physx_ring_wait_ready() : __atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE);
+    if (state != 1 && !(op == PG_OP_ALLOC && state == 0)) return 0;
     uint32_t head = (uint32_t)__atomic_load_n(&physx_ring.ctrl[3], __ATOMIC_RELAXED);
 #ifdef __EMSCRIPTEN__
     for (int spins = 0; ; spins++) {
@@ -313,7 +346,7 @@ static int physx_ring_push(uint32_t op, uint32_t a0, uint32_t a1, uint32_t a2,
     }
 #endif
     if (op == PG_OP_SYNC) a0 = ++physx_sync_seq;  // assign in publication order, after any lock release
-    physx_dirty = op != PG_OP_SYNC;
+    if (op != PG_OP_ALLOC) physx_dirty = op != PG_OP_SYNC;   // an allocation has no result to wait for: saves and syncs ignore it
     uint32_t *e = physx_ring.entries[head & (PG_RING_CAP_N - 1u)];
     e[0] = op; e[1] = a0; e[2] = a1; e[3] = a2; e[4] = a3; e[5] = a4; e[6] = a5; e[7] = a6;
     if (arg_blob && arg_bytes) {
@@ -338,7 +371,8 @@ static int physx_post_sync(void) {
 // PG_SYNC_DONE is published after those writes. No ring state survives a fresh load.
 int physx_snap_ready(void) {
     if (!cuda_gpu_exec()) return 1;
-    if (physx_sync_waiters) return 0;  // even an acknowledged waiter still needs the host lock
+    if (physx_sync_waiters || physx_snap_starting()) return 0;  // even an acknowledged waiter still needs the host lock
+    if (__atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE) == 2) return 1;   // failed: nothing will ever be written
     if (physx_dirty) {
         // Do not block in the normal ring-full/worker-init waits on the Present thread.
         uint32_t head = __atomic_load_n(&physx_ring.ctrl[3], __ATOMIC_RELAXED);
@@ -357,8 +391,7 @@ int physx_snap_ready(void) {
 
 static void physx_ring_sync(void) {
     if (!physx_dirty && (uint32_t)__atomic_load_n(&physx_ring.ctrl[6], __ATOMIC_ACQUIRE) == physx_sync_seq) return;
-    physx_ring_wait_ready();
-    if (__atomic_load_n(&physx_ring.ctrl[2], __ATOMIC_ACQUIRE) != 1) return;
+    if (physx_ring_wait_ready() != 1) return;
     if (!physx_post_sync()) return;
 #ifdef __EMSCRIPTEN__
     uint32_t seq = physx_sync_seq;
@@ -952,6 +985,7 @@ static uint32_t XInputGetBatteryInformation_(Ctx *c) {
 
 #include "chapter.inc"
 #include "lua_host.inc"
+#include "scene.inc"
 
 // The 18 flat exports, from one list so the two DLL names cannot drift apart: STEAM_EXPORTS(X) expands into the
 // steam_api.dll table and again into common.dll's (nargs < 0: cdecl, the caller pops its arguments; every call site in
@@ -989,6 +1023,7 @@ static uint32_t D3DXDisassembleShader_(Ctx *c) { (void)c; return d3dx_unavail(c,
 #define S(name, n) {"steam_api.dll", #name, n, name##_},
 #define SC(name, n) {"common.dll", #name, n, name##_},
 const Api mafia_apis[] = {
+    {"rn", "card_load0", 4, card_load0_}, {"rn", "card_load1", 4, card_load1_}, {"rn", "card_load2", 4, card_load2_},   // host/lua_host.inc: the three script loaders
     STEAM_EXPORTS(S)
     STEAM_EXPORTS(SC)
     {"steam_api.dll", "ISteamUser::2", 1, ISteamUser_GetSteamID_},
@@ -1052,6 +1087,7 @@ const Api mafia_apis[] = {
     {"rn", "chapter_post", 1, chapter_post_},           // host/chapter.inc: RN_CHAPTER (GameCtl +0xa4)
     {"rn", "mission_filllist", 1, mission_filllist_},   // host/chapter.inc: native LoadMission (menu.mission.filllist)
     {"rn", "menu_visibility", 1, menu_visibility_},
+    {"rn", "screen_activate", 1, screen_activate_},     // host/chapter.inc: the pause menu's Feedback row
     {"rn", "apex_option", 1, apex_option_},             // host/chapter.inc: Options APEX PhysX, restart-pending for Quick Resume
     {"rn", "menu_bind_kb", 0, menu_bind_kb_},           // host/chapter.inc: full keyboard menu bindings (Arrows+WASD/Enter+Space/Esc+Backspace)
 };

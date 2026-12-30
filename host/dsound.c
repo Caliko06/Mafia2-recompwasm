@@ -421,8 +421,9 @@ static uint32_t Release_(Ctx *c) {
 static float out[2 * 4096];
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+#include "deadline.h"
 // Header: frames written (mixer), frames taken (web/audio.js), ring address, ring size in stereo float frames.
-#define RING 16384
+#define RING 32768                      // 743 ms: bursty phones (moto e40) pull up to 22k frames at once (web/audio.js extra)
 static float ring[2 * RING];
 static uint32_t ring_hdr[12];           // [4] frames of silence the page played (underruns), [5] resyncs, [6] peak, [8] frames a resync skipped: web/audio.js;
                                         // [7] saturated samples, [9] frames overwritten before the page took them: emit()
@@ -751,6 +752,15 @@ static void *mixer(void *arg) {
             uint64_t us = frames_to * 1000000ull / RATE;
             if (us < 100) us = 100;
             if (us > 20000) us = 20000;
+#ifdef __EMSCRIPTEN__
+            // Under a coarse clock the worklet is a better wake source than a 5.8 ms timer.
+            // Keep the deadline as a fallback when audio is suspended or has not started.
+            if (host_coarse_timer()) {
+                uint32_t taken = __atomic_load_n(&ring_hdr[1], __ATOMIC_ACQUIRE);
+                emscripten_futex_wait(&ring_hdr[1], taken, us / 1000.0);
+                continue;
+            }
+#endif
             host_park_us((uint32_t)us);
         }
     }

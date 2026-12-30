@@ -176,7 +176,7 @@ html.booting #cheatsBtn, #card:not([data-state=gone]):not([data-state=ready]) ~ 
     else (document.exitPointerLock || document.webkitExitPointerLock)?.call(document);
   }
   function returnMouse() {
-    if (open || !resume || document.querySelector('dialog[open]') || typing(document.activeElement)) return;   // a dialog took over: it reopens the book
+    if (open || !resume || document.querySelector('dialog[open]') || typing(document.activeElement)) return;   // a question took over: it reopens the book
     resume = false;
     if (globalThis.rnPadCtl?.isExclusive?.()) globalThis.rnPadCtl.requestLock();
   }
@@ -205,7 +205,7 @@ html.booting #cheatsBtn, #card:not([data-state=gone]):not([data-state=ready]) ~ 
   // +0x1c with the type in the low byte (14 person, 18 car). Scripts can only look one up with a guid object, so the chunk
   // makes spare ones from Vito's and each gets the guid of one entity. The item's chunk then sees E = {{d=metres, e=wrapper}},
   // nearest first (the world box at +0x238..0x24c lets an item skip buses), without Vito, his car or story characters (health above 300).
-  async function around(it) {
+  async function aroundNow(it) {
     const n = 120, mk = await runLua(PLAYER + `rnG={} for i=1,${n} do rnG[i]=p:GetGuid() end local m=getmetatable(rnG[1]) local t=m.__tostring m.__tostring=nil local o={} for i=1,${n} do o[i]=string.match(tostring(rnG[i]),"%x+$") end m.__tostring=t return table.concat(o,",")`);
     if (mk.err || mk.out[0] === '!') return mk;
     const M = globalThis.rnModule, dv = new DataView(M.HEAPU8.buffer), u = a => a < dv.byteLength - 4 ? dv.getUint32(a, true) : 0, f = a => dv.getFloat32(a, true);
@@ -216,10 +216,13 @@ html.booting #cheatsBtn, #card:not([data-state=gone]):not([data-state=ready]) ~ 
     return runLua(PLAYER + `local E,o,mine={},p:GetPos(),p:GetOwner() for i=1,${k} do local e=game.entitywrapper:GetEntityByGUID(rnG[i]) if e then local ok,d=pcall(function() local q=e:GetPos() return math.sqrt((q.x-o.x)^2+(q.y-o.y)^2+(q.z-o.z)^2) end)
       if ok and d<${it.radius || 60} and not (mine and d<3) and (${it.near}~=14 or (e.health or 0)>0 and e.health<=300) then E[#E+1]={d=d,e=e} end end end rnG=nil table.sort(E,function(a,b) return a.d<b.d end) if #E==0 then return "!Nobody around" end ` + it.run);
   }
-  globalThis.rnAround = around;
+  // One at a time: the list goes through a global of the script VM in more than one step, and two at once (two cheats that scan the
+  // street) took each other's.
+  let turn = Promise.resolve();
+  const around = it => { const r = turn.then(() => aroundNow(it)); turn = r.catch(() => {}); return r; };
   const say = t => { foot.firstChild ? foot.firstChild.textContent = t : foot.append(t); };
   async function use(it) {
-    if (!it) return;                                  // the chosen row is gone
+    if (!it) return;                                  // no row is chosen
     if (it.near) { const r = await around(it); say(r.err ? (r.err === 2 ? 'Start playing first' : 'Not possible right now') : r.out.replace(/^!/, '')); if (r.err === 1) console.log('cheats: ' + it.id + ': ' + r.out); return; }
     if (it.js) { const t = await it.js(); draw(); say(t || it.hint); return; }
     if (it.jump) { show(false); globalThis.rnJumpChapter?.(it.jump) || globalThis.rnShell?.toast('Wait for the game to load'); return; }
@@ -244,7 +247,7 @@ html.booting #cheatsBtn, #card:not([data-state=gone]):not([data-state=ready]) ~ 
     [...nav.children].forEach((b, i) => { b.setAttribute('role', 'tab'); b.setAttribute('aria-selected', i === page); });
     list.replaceChildren(...pages[page].items.map((it, i) => {
       const li = document.createElement('li'), s = document.createElement('span');
-      li.append(it.label, s); s.textContent = it.toggle ? (active.has(it.id) ? 'on' : 'off') : it.state?.() || '';
+      li.dataset.id = it.id; li.append(it.label, s); s.textContent = it.toggle ? (active.has(it.id) ? 'on' : 'off') : it.state?.() || '';
       li.classList.toggle('on', active.has(it.id)); li.setAttribute('role', 'option'); li.setAttribute('aria-current', i === row);
       li.onmouseenter = () => { if (row !== i) { row = i; mark(); } }; li.onclick = () => { row = i; mark(); use(it); };
       return li;
@@ -255,6 +258,12 @@ html.booting #cheatsBtn, #card:not([data-state=gone]):not([data-state=ready]) ~ 
   function mark() {
     [...list.children].forEach((li, i) => { li.setAttribute('aria-current', i === row); if (i === row) li.scrollIntoView({ block: 'nearest' }); });
     say(pages[page].items[row]?.hint || '');
+  }
+  // For a page that changes on its own: the chosen entry and the message stay.
+  function redraw() {
+    if (!open || capturing) return;
+    const id = list.children[row]?.dataset.id, text = foot.firstChild?.textContent, items = pages[page].items, at = items.findIndex(i => i.id === id);
+    row = at >= 0 ? at : Math.min(row, items.length - 1); draw(); say(text);
   }
   function show(v, name) {
     if (v === open) return;
@@ -301,6 +310,6 @@ html.booting #cheatsBtn, #card:not([data-state=gone]):not([data-state=ready]) ~ 
   globalThis.rnNativeRows = ['god', 'ammo', 'cops', 'eyes', 'heal', 'cash', 'all', 'tank', 'valet', 'fix'].map(byId).filter(Boolean).map(it => ({
     text: () => it.label + (it.toggle ? (active.has(it.id) ? ': on' : ': off') : ''), run: () => use(it) }));
   globalThis.rnNativeRows.push({ text: () => 'All cheats', run: () => show(true) });
-  globalThis.rnBook = { show, isOpen: () => open };
+  globalThis.rnBook = { show, redraw, isOpen: () => open };
   globalThis.rnCheats = { open: name => show(true, name), close: () => show(false), toggle: () => show(!open), getKey: () => key, setKey, resetKey };
 })();

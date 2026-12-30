@@ -34,7 +34,7 @@ GEN_FLAGS = ("-O0", "-Wno-everything") + (("-DRN_PAR",) if PAR else ())
 # The host runtime (ported from payne2-RE host/). build/spike/host_boot.c stays on disk, unlinked.
 HOST_SRCS = [os.path.join(HOST, f + ".c") for f in (
     "main", "dispatch", "cpu", "fast", "prof_va", "win32", "threads", "files", "user32", "gdi32", "dinput8", "input", "images", "dsound", "mafia", "net", "nt6",
-    "galaxy", "bink", "d3d9", "gpu", "sm3", "parbench", "snap")]
+    "galaxy", "bink", "d3d9", "gpu", "sm3", "parbench", "snap", "physx_cloth", "physx_cloth_solve", "mp3_fast")]
 HOST_FLAGS = ("-O1", "-g", "-std=gnu11", "-Wall", "-Wno-unused-function", "-Wno-unknown-pragmas") + (("-DRN_PAR",) if PAR else ())
 
 

@@ -73,6 +73,10 @@ enum {
     GPU_UNBINDS = 21,   // id: same for a bind group id
     GPU_RESTORE = 22,   // device_gen: first command of the packet that rebuilds every live object on the page's new device
                         // (d3d9.c device_restore); the page drains the packets before it
+    GPU_OWN_STORE = 23, // id, size, blob_off: store a quiet VB/IB in the worker's OPFS cold backing store before dropping CPU copy
+    GPU_OWN_RESTORE = 24, // id, level, layer, kind (0 tex level, 1 buf): restore a dropped resource from OPFS on GPU_RESTORE.
+                        // kind 2: drop the store. 3: mark, 0, u32 address: take the store's index as of that mark, answer 1 or 2 there.
+                        // 4: mark: keep the index as of now for a commit of the epoch log (web/epoch_worker.js)
 };
 #define GPU_NODS 0xffffffffu
 
@@ -154,16 +158,15 @@ typedef struct {
     uint32_t seq, presents, w_wait;
     // written by the page
     _Alignas(128) uint32_t done;
-    uint32_t shown, reads, queries, r_wait, device_gen;   // device_gen: +1 when a new GPU device replaced a lost one
+    uint32_t shown, reads, queries, r_wait, device_gen, own_ready, period_us;   // period_us: the refresh period it measured, 0 = unknown; device_gen: +1 on lost device; own_ready: 1=OPFS ready, 2=unavail
     _Alignas(128) GpuPacket slot[GPU_SLOTS];
 } GpuBox;
 _Static_assert(offsetof(GpuBox, abi) == 0 && offsetof(GpuBox, seq) == 4 && offsetof(GpuBox, presents) == 8 &&
                offsetof(GpuBox, w_wait) == 12 && offsetof(GpuBox, done) == 128 && offsetof(GpuBox, shown) == 132 &&
                offsetof(GpuBox, reads) == 136 && offsetof(GpuBox, queries) == 140 && offsetof(GpuBox, r_wait) == 144 && offsetof(GpuBox, device_gen) == 148 &&
+               offsetof(GpuBox, own_ready) == 152 &&
                offsetof(GpuBox, slot) == 256 && sizeof(GpuBox) == 384, "mailbox");
 
-extern int gpu_pkstat_on;           // RN_PKSTAT=1 (host/gpu.c pkstat)
-extern uint64_t gpu_stat_uni_dupg, gpu_stat_uni_pack, gpu_stat_uni_k[2], gpu_stat_uni_rel, gpu_stat_uni_hw, gpu_stat_uni_delta;  // RN_PKSTAT: uni bytes with exact 16-byte blocks (host/gpu.c pkstat)
 void gpu_cmd(int op, int n, const uint32_t *w);
 uint32_t *gpu_draw(uint32_t nwords);   // a GPU_DRAW record of nwords X_* words
 uint8_t *gpu_vtx(uint32_t n, uint32_t *off);
@@ -178,17 +181,23 @@ GpuTab *gpu_tab_new(void);
 uint32_t gpu_tab_get(GpuTab *t, const uint32_t *key, uint32_t n, const uint32_t *refs, uint32_t nrefs, int *fresh);
 // Entries whose refs include obj are dropped; each dropped id goes to drop(id).
 void gpu_tab_kill(GpuTab *t, uint32_t obj, void (*drop)(uint32_t id));
+// Once per frame: looks at the next `look` entries and drops those no draw touched (gpu_tab_touch) for more than `idle` frames.
+void gpu_tab_touch(GpuTab *t, uint32_t id);
+void gpu_tab_sweep(GpuTab *t, uint32_t idle, uint32_t look, void (*drop)(uint32_t id));
 uint32_t gpu_tab_live(const GpuTab *t);
 void gpu_tab_free(GpuTab *t);
 uint8_t *gpu_blob(uint32_t n, uint32_t *off);
 int gpu_full(void);
 int gpu_packet_empty(void);              // the packet being built has no command yet
 uint32_t gpu_device_gen(void);          // box.device_gen
+int gpu_own_ready(void);                // box.own_ready: 0=init, 1=OPFS ready, 2=unavailable
 void gpu_submit(int present);
 int gpu_queued(void);
+uint32_t gpu_display_us(void);   // the screen's refresh period, 0 while the page has not measured it
 int gpu_screen_free(void);
 double gpu_wait_slot(void);
 double gpu_wait(void);
+void gpu_read_q(uint32_t id, uint32_t level, uint32_t layer, uint32_t w, uint32_t h, uint32_t pitch, void *dst);
 void gpu_read(uint32_t id, uint32_t level, uint32_t layer, uint32_t w, uint32_t h, uint32_t pitch, void *dst);
 void gpu_wait_read(void);
 uint32_t gpu_queries_done(void);       // box.queries: occlusion results the page has written

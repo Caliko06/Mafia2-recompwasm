@@ -37,6 +37,9 @@ typedef struct {
     int has_cur, has_nxt;
     float gain;         // BinkSetVolume: 32768 -> 1.0f
     float pan_l, pan_r; // BinkSetPan: 32768 -> (1.0f, 1.0f)
+    uint32_t have;      // bytes of data that arrived (in order)
+    int io;             // slot of the request in flight (web_async_read), -1 none
+    uint32_t io_n, fails;
 } BinkTrack;
 
 typedef struct {
@@ -59,7 +62,7 @@ typedef struct {
     uint64_t t0;
     uint64_t pause_t0;
     int started;               // latched on first BinkDoFrame so audio waits for texture setup
-    int skip, paused;
+    int skip, paused, story;   // story: a film the player may skip (anything but the menu's background)
     int audio_clock_active;    // 1 once bink_mix has produced samples for this movie
     int audio_ended;
     uint32_t mix_samples;
@@ -69,6 +72,10 @@ typedef struct {
     uint32_t catchup;
     uint32_t frame_buffers;
     int io_busy;
+    // The next frame or sound has not arrived: the last picture stays (black before the first), the clock stands still and the
+    // game goes on presenting. hold_t0 = since when.
+    int hold;
+    uint64_t hold_t0;
 } Movie;
 
 static Movie movies[BINK_MAX_MOVIES];
@@ -98,12 +105,17 @@ static uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; 
 
 static int movie_skipped(const char *base) {
     static const char *list = NULL;
-    static int init = 0;
+    static int init = 0, chapter = 0, menus = 0;
     if (!init) {
         list = getenv("RN_MOVIE_SKIP");
         if (!list) {
             const char *ch = getenv("RN_CHAPTER");
-            if (ch && *ch) list = "1";
+            if (ch && *ch) {
+                list = "1"; chapter = 1;
+                // F9 / Quick Resume starts inside the chapter. The first menu
+                // movie in this process is already the player's return to it.
+                menus = getenv("RN_SNAP_LOAD") != NULL;
+            }
         }
         init = 1;
     }
@@ -111,6 +123,9 @@ static int movie_skipped(const char *base) {
     char nm[64]; size_t k = 0;
     for (const char *p = base; *p && *p != '.' && k < sizeof nm - 1; p++) nm[k++] = (char)tolower((unsigned char)*p);
     nm[k] = 0;
+    // A chapter start skips the menu's video once, on the way in. Back in the main menu it plays: skipped, the menu showed the
+    // never-written plane buffers as green noise.
+    if (chapter && !strcmp(nm, "menubackground") && menus++) return 0;
     for (const char *p = list; *p; ) {
         while (*p == ',' || *p == ' ') p++;
         const char *e = p;
@@ -122,9 +137,36 @@ static int movie_skipped(const char *base) {
     return 0;
 }
 
+// The page's "Skip" button (web/skip.js): is a film playing, and end it. The game sees its last frame and goes on by itself.
+int bink_story_playing(int skip) {
+    int on = 0;
+    pthread_mutex_lock(&amx);
+    for (int k = 0; k < BINK_MAX_MOVIES; k++) {
+        Movie *m = &movies[k];
+        if (!m->guest || !m->story || !m->started || m->skip || m->paused) continue;
+        on = 1;
+        if (skip) m->skip = 1;
+    }
+    pthread_mutex_unlock(&amx);
+    return on;
+}
+
+// The main menu is a cutscene to the engine too: the film behind it. Skipping that one leaves black letters on black (seen 2026-12-29).
+int bink_menu_open(void) {
+    int on = 0;
+    pthread_mutex_lock(&amx);
+    for (int k = 0; k < BINK_MAX_MOVIES; k++) on |= movies[k].guest && !movies[k].story;
+    pthread_mutex_unlock(&amx);
+    return on;
+}
+
+// A call on a movie that is no longer open does nothing: every caller takes NULL as "nothing to do". It used to halt, and a
+// player's game died 8 s into the intro on it (field, main1224s), where the worst a lost movie call can cost is the movie.
 static Movie *movie_of(Ctx *c, uint32_t bnk) {
     for (int k = 0; k < BINK_MAX_MOVIES; k++) if (bnk && movies[k].guest == bnk) return &movies[k];
-    rn_halt(c, "bink: %08x is not an open Bink handle", bnk);
+    static unsigned said;
+    if (__atomic_fetch_add(&said, 1, __ATOMIC_RELAXED) < 8)
+        rn_log("bink: %08x is not an open Bink handle (ret %08x), ignored", bnk, ld(c, c->r[ESP], 4));
     return NULL;
 }
 
@@ -133,6 +175,9 @@ void files_load(void);
 int web_read(const char *real, double off, uint8_t *dst, int n);
 void web_video_start(const char *real, uint64_t end);
 int64_t web_cached_read(const char *real, uint64_t size, uint64_t off, uint8_t *dst, uint32_t n, int video);
+int web_video_have(const char *real, uint64_t end, uint64_t off, uint32_t n);
+int web_async_read(const char *real, uint64_t off, uint8_t *dst, uint32_t n);
+int web_async_got(int slot, int *got);
 #define MOVIES "movies"
 #else
 #define MOVIES "build/movies"
@@ -193,6 +238,71 @@ static void track_skip_priming(BinkTrack *tr) {
         rem -= take;
     }
 }
+
+// The sound of a movie comes in pieces while it plays: two whole tracks (up to 7.9 MB) read inside BinkOpen froze the game
+// 0.25 s on a LAN and for the whole download elsewhere. AUDIO_FIRST is 2 s of the densest track.
+enum { AUDIO_FIRST = 64 << 10, AUDIO_PIECE = 512 << 10, AUDIO_MARGIN = 16 << 10, HOLD_MAX_US = 10000000 };
+static void track_begin(BinkTrack *tr) {            // the first piece is here
+    if (tr->codec == 2) { tr->pcm = (const float *)tr->data; tr->pcm_n = tr->samples; tr->pcm_at = 0; return; }
+    tr->audio = plm_audio_create_with_buffer(plm_buffer_create_with_memory(tr->data, tr->len, 0), 1);
+    track_skip_priming(tr);
+}
+static int track_ready(const BinkTrack *tr, uint32_t n) {       // n more source frames can be mixed without running out
+    if (!tr->active || tr->have >= tr->len) return 1;
+    if (!tr->have) return 0;
+    if (tr->codec == 2) return (uint64_t)(tr->pcm_at + n) * tr->ch * 4 <= tr->have;
+    return tr->audio && (tr->audio->buffer->bit_index >> 3) + AUDIO_MARGIN <= tr->have;
+}
+#ifdef __EMSCRIPTEN__
+// Buffers a closed movie left with a request still writing into them.
+static struct { uint8_t *data; int io; } orphans[BINK_MAX_MOVIES * 2];
+static void orphans_reap(void) {
+    for (size_t i = 0; i < sizeof orphans / sizeof orphans[0]; i++) {
+        int got;
+        if (orphans[i].data && web_async_got(orphans[i].io, &got)) { free(orphans[i].data); orphans[i].data = NULL; }
+    }
+}
+static void orphan_add(uint8_t *data, int io) {
+    for (;;) {
+        orphans_reap();
+        for (size_t i = 0; i < sizeof orphans / sizeof orphans[0]; i++)
+            if (!orphans[i].data) { orphans[i].data = data; orphans[i].io = io; return; }
+        nanosleep(&(struct timespec){0, 1000000L}, NULL);
+    }
+}
+static void audio_pump(Movie *m) {
+    for (uint32_t i = 0; i < m->num_tracks; i++) {
+        BinkTrack *tr = &m->tracks[i];
+        if (!tr->active || tr->have >= tr->len) continue;
+        int got;
+        if (tr->io >= 0) {
+            if (!web_async_got(tr->io, &got)) continue;
+            tr->io = -1;
+            pthread_mutex_lock(&amx);
+            if (got == (int)tr->io_n) {
+                int first = !tr->have;
+                tr->have += tr->io_n;
+                tr->fails = 0;
+                if (first) track_begin(tr);
+            } else if (++tr->fails > 5) {           // the rest of this track is lost: it ends here, the picture goes on
+                rn_log("bink: %s track %u stops at %u of %u bytes", m->path, tr->id, tr->have, tr->len);
+                tr->len = tr->have;
+                if (tr->audio) tr->audio->buffer->length = tr->have;
+                if (tr->codec == 2) tr->samples = tr->have / (tr->ch * 4);
+                if (!tr->have) { tr->active = 0; m->active_tracks--; }
+            }
+            pthread_mutex_unlock(&amx);
+        }
+        if (tr->active && tr->have < tr->len) {
+            uint32_t n = tr->len - tr->have, cap = tr->have ? AUDIO_PIECE : AUDIO_FIRST;
+            tr->io_n = n < cap ? n : cap;
+            tr->io = web_async_read(m->path, tr->off + tr->have, tr->data + tr->have, tr->io_n);
+        }
+    }
+}
+#else
+static void audio_pump(Movie *m) { (void)m; }
+#endif
 
 static void track_rewind(BinkTrack *tr) {
     if (!tr->active) return;
@@ -265,6 +375,9 @@ static void movie_free(Movie *m) {
     if (m->video) plm_video_destroy(m->video);
     for (uint32_t i = 0; i < m->num_tracks && i < BINK_MAX_TRACKS; i++) {
         if (m->tracks[i].audio) plm_audio_destroy(m->tracks[i].audio);
+#ifdef __EMSCRIPTEN__
+        if (m->tracks[i].active && m->tracks[i].io >= 0 && m->tracks[i].data) { orphan_add(m->tracks[i].data, m->tracks[i].io); continue; }
+#endif
         free(m->tracks[i].data);
     }
 #ifndef __EMSCRIPTEN__
@@ -313,13 +426,13 @@ static uint32_t BinkOpen_(Ctx *c) {
     int len = snprintf(t.path, sizeof t.path, "%s/", getenv("RN_MOVIES") ? getenv("RN_MOVIES") : MOVIES);
     for (const char *p = base; *p && *p != '.' && len < (int)sizeof t.path - 5; p++) t.path[len++] = (char)tolower((unsigned char)*p);
     snprintf(t.path + len, sizeof t.path - len, ".bkm");
-    uint8_t h[64];
+    uint8_t h[64 + BINK_MAX_TRACKS * 32];                   // the header and, in every pack, the track table right after it
     uint32_t ver = 0, a_off = 0, a_len = 0, hdr_tracks = 0;
 #ifndef __EMSCRIPTEN__
     t.f = fopen(t.path, "rb");
     if (t.f)
 #endif
-    if (pack_read(&t, 0, h, 64) && !memcmp(h, "BKM1", 4)) {
+    if (pack_read(&t, 0, h, sizeof h) && !memcmp(h, "BKM1", 4)) {
         ver = u32(h + 4);
         if (ver >= 1 && ver <= 3) {
             t.frames = u32(h + 8); t.w = u32(h + 12); t.h = u32(h + 16); t.num = u32(h + 20); t.den = u32(h + 24);
@@ -336,14 +449,15 @@ static uint32_t BinkOpen_(Ctx *c) {
     }
 
     t.skip = movie_skipped(base);
+    t.story = strncasecmp(base, "menubackground", 14) != 0;
 #ifdef __EMSCRIPTEN__
     if (!t.skip) web_video_start(t.path, t.v_off + t.v_len);
 #endif
     // Populate track metadata from v1/v2 (single track) or v3 (multi-track table).
     if (ver == 3) {
         uint32_t nt = hdr_tracks <= BINK_MAX_TRACKS ? hdr_tracks : BINK_MAX_TRACKS;
-        uint8_t tbl[BINK_MAX_TRACKS * 32];
-        if (nt > 0 && a_len >= nt * 32 && pack_read(&t, a_off, tbl, nt * 32)) {
+        uint8_t far_tbl[BINK_MAX_TRACKS * 32], *tbl = a_off == 64 ? h + 64 : far_tbl;
+        if (nt > 0 && a_len >= nt * 32 && (tbl != far_tbl || pack_read(&t, a_off, tbl, nt * 32))) {
             t.num_tracks = nt;
             for (uint32_t i = 0; i < nt; i++) {
                 const uint8_t *e = tbl + i * 32;
@@ -362,7 +476,8 @@ static uint32_t BinkOpen_(Ctx *c) {
     }
 
     // Load only tracks selected by BinkSetSoundTrack (or default track 0 when BINKSNDTRACK is not set).
-    int sound_ok = snd_open && t.num_tracks > 0 && !((flags & BINKSNDTRACK) && !snd_tracks);
+    // A skipped movie ends at once: its audio (2 whole tracks) was a quarter of a second of frozen game for nothing.
+    int sound_ok = !t.skip && snd_open && t.num_tracks > 0 && !((flags & BINKSNDTRACK) && !snd_tracks);
     if (sound_ok) {
         for (uint32_t i = 0; i < t.num_tracks; i++) {
             BinkTrack *tr = &t.tracks[i];
@@ -371,18 +486,16 @@ static uint32_t BinkOpen_(Ctx *c) {
             if (tr->ch != 1 && tr->ch != 2) continue;
             if (tr->codec == 2 && (uint64_t)tr->samples * tr->ch * 4 > tr->len) continue;
             tr->data = malloc(tr->len);
-            if (!tr->data || !pack_read(&t, tr->off, tr->data, tr->len)) {
-                free(tr->data); tr->data = NULL;
-                continue;
-            }
-            if (tr->codec == 2) {
-                tr->pcm = (const float *)tr->data;
-                tr->pcm_n = tr->samples;
-                tr->pcm_at = 0;
-            } else {
-                tr->audio = plm_audio_create_with_buffer(plm_buffer_create_with_memory(tr->data, tr->len, 0), 1);
-                if (!tr->audio) { free(tr->data); tr->data = NULL; continue; }
-                track_skip_priming(tr);
+            if (!tr->data) continue;
+            tr->io = -1;
+#ifdef __EMSCRIPTEN__
+            tr->io_n = tr->len < AUDIO_FIRST ? tr->len : AUDIO_FIRST;
+            tr->io = web_async_read(t.path, tr->off, tr->data, tr->io_n);
+#endif
+            if (tr->io < 0) {                       // a file only a synchronous read can serve
+                if (!pack_read(&t, tr->off, tr->data, tr->len)) { free(tr->data); tr->data = NULL; continue; }
+                tr->have = tr->len;
+                track_begin(tr);
             }
             tr->active = 1;
             t.active_tracks++;
@@ -406,7 +519,9 @@ static uint32_t BinkOpen_(Ctx *c) {
     *m = t;
     bink_opens_cnt++;
     pthread_mutex_unlock(&amx);
-    if (!m->skip) video_start(m);
+#ifndef __EMSCRIPTEN__
+    if (!m->skip) video_start(m);                   // on the web at the first DoFrame that finds its first block (movie_waits)
+#endif
     pthread_mutex_lock(&amx);
     m->t0 = now_us();
     m->io_busy = 0;
@@ -448,11 +563,47 @@ static uint32_t BinkClose_(Ctx *c) {
 }
 
 #include "bink_planes.inc"
+// 1 while the picture or the sound of the next frame is still on its way. After HOLD_MAX_US the old way: read and wait.
+static int movie_waits(Ctx *c, Movie *m, uint32_t fn) {
+#ifdef __EMSCRIPTEN__
+    audio_pump(m);
+    int waits = 0;
+    uint64_t now = now_us(), left = m->video ? m->v_len - m->v_pos : m->v_len, at = m->video ? m->v_pos : 0;
+    if (fn > m->decoded && left && (!m->video || plm_buffer_get_remaining(m->video->buffer) < CHUNK / 2))
+        waits = !web_video_have(m->path, m->v_off + m->v_len, m->v_off + at, left < CHUNK ? (uint32_t)left : CHUNK);
+    pthread_mutex_lock(&amx);
+    for (uint32_t i = 0; i < m->num_tracks && !waits; i++) waits = !m->started && !track_ready(&m->tracks[i], BINK_MIX_RATE / 4);
+    if (waits && !m->hold) { m->hold = 1; m->hold_t0 = now; }
+    if (waits && now - m->hold_t0 > HOLD_MAX_US) waits = 0;
+    if (!waits && m->hold) {
+        uint64_t held = now - m->hold_t0;
+        m->hold = 0;
+        m->t0 += held; m->mix_wall_us = now;
+        if (m->audio_ended) m->audio_end_wall += held;
+        if (held > 50000) rn_log("bink: %s waited %u ms for its data at frame %u, the game kept running", m->path, (uint32_t)(held / 1000), fn);
+    }
+    pthread_mutex_unlock(&amx);
+    if (waits && !m->decoded && m->frame_buffers) {             // never written planes are green: black until the first frame
+        uint32_t nbuf = ld(c, m->frame_buffers, 4);
+        for (uint32_t k = 0; k < nbuf && k < 2; k++) for (int p = 0; p < 3; p++) {
+            uint32_t pl = m->frame_buffers + 0x18 + k * 48 + p * 12, a = ld(c, pl + 4, 4), pitch = ld(c, pl + 8, 4), rows = p ? m->h / 2 : m->h;
+            if (a && a + (uint64_t)pitch * rows <= c->memsz) memset(c->mem + a, p ? 128 : 16, (size_t)pitch * rows);
+        }
+    }
+    if (!waits && !m->video) video_start(m);
+    return waits;
+#else
+    (void)c; (void)m; (void)fn;
+    return 0;
+#endif
+}
+
 static uint32_t BinkDoFrame_(Ctx *c) {
     Movie *m = movie_of(c, ARG(0));
     if (!m) return 0;
     uint32_t fn = ld(c, m->guest + B_FRAMENUM, 4);
     if (m->skip) { st(c, m->guest + B_LASTFRAMENUM, fn, 4); return 0; }
+    if (movie_waits(c, m, fn)) return 0;
     if (!m->started) {
         pthread_mutex_lock(&amx);
         if (!m->started) {
@@ -519,6 +670,7 @@ static uint32_t BinkWait_(Ctx *c) {
     Movie *m = movie_of(c, ARG(0));
     if (m) m->catchup = 0;
     if (!m || m->skip || m->paused) return 0;
+    if (m->hold) return 1;
     uint64_t fn = ld(c, m->guest + B_FRAMENUM, 4);
     return movie_elapsed_us(m) < (fn - 1) * 1000000ull * m->den / m->num;
 }
@@ -528,7 +680,7 @@ static uint32_t BinkShouldSkip_(Ctx *c) {
     // The game loops DoFrame; while (ShouldSkip) { NextFrame; DoFrame; } before each present.
     // Behind by more than decode can recover, an uncapped answer never returns to the present
     // (logos froze under load), and past the last frame NextFrame wraps before the game reads the end.
-    if (!m || m->skip || m->paused) return 0;
+    if (!m || m->skip || m->paused || m->hold) return 0;
     uint64_t fn = ld(c, m->guest + B_FRAMENUM, 4);
     if (fn >= m->frames || m->catchup >= BINK_CATCHUP) return 0;
     uint64_t due = movie_elapsed_us(m) * m->num / (1000000ull * m->den) + 1;
@@ -660,7 +812,10 @@ void bink_mix(float *out, uint32_t n) {
     uint64_t now = now_us();
     for (int k = 0; k < BINK_MAX_MOVIES; k++) {
         Movie *m = &movies[k];
-        if (!m->guest || !m->active_tracks || !m->started || m->paused || m->skip) continue;
+        if (!m->guest || !m->active_tracks || !m->started || m->paused || m->skip || m->hold) continue;
+        int dry = 0;
+        for (uint32_t t = 0; t < m->num_tracks; t++) dry |= !track_ready(&m->tracks[t], n * 2);
+        if (dry) { m->mix_wall_us = now; continue; }            // the sound is late: the clock (and so the picture) waits for it
         uint32_t got_max = 0;
         for (uint32_t t = 0; t < m->num_tracks; t++) {
             BinkTrack *tr = &m->tracks[t];

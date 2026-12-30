@@ -206,6 +206,7 @@ int main(int argc, char **argv) {
 
     win32_init(c, rn_images[0].size);
     rn_chapter_install(c);       // RN_CHAPTER (host/chapter.inc): off unless set
+    rn_card_install(c);          // host/lua_host.inc: the title card over the load, unless RN_CARD=0
     image_tls_init(c);
     threads_init(c);
     rn_prof_va_init(c);

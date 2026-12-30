@@ -61,6 +61,27 @@ if target.NAME == "gog":
     # SEH chain changed since _setjmp3 (0xe797a0), then `jmp [edx+0x14]` resumes past host frames. Lua errors in the
     # benchmark take the no-RtlUnwind path, so the jump itself marks the unwind (host/win32.c rn_longjmp_uw).
     MID_HOOKS[0xe79796] = "rn_longjmp_uw"
+    # TinyAlloc pool constructor (this, reserve, cap): both live call sites (0x62407d Lua, 0x15b4746) pass 128 MB and 4 MB, and
+    # the pool never commits past cap (0x622a47). host/win32.c rn_tiny_pool lowers the reserve argument to cap on a small window.
+    MID_HOOKS[0x6234d0] = "rn_tiny_pool"
+    # host/language.inc: the game's one lookup of a text by its number, 0x11ee570, has found it (zword and objdump agree): the text is
+    # in ecx or in edx, its number in ebp. The player's language gives its own.
+    MID_HOOKS[0x11ee5c5] = "rn_language_text"
+    MID_HOOKS[0x11ee647] = "rn_language_text2"
+    # Frame time 0x5a0e70(this = timer in esi): [esi+8] holds the milliseconds since the last frame, the only field its one caller
+    # reads (0x4ed0a4). The game enforces its 1 ms minimum only when [0x1abfe30]+0xe is set (0x5a0eab), so a loading tick under
+    # 1 ms gave 0 and 0x5acae0 divided by it. host/user32.c rn_frame_ms makes it 1 here, after the timer's base time was worked out
+    # from the real number: raising eax at 0x5a0f3a instead ran the base ahead of the clock, and a negative difference gets 2^32
+    # added (0x5a0f49). zword 0.2.4 and objdump agree on the bytes; zword does not model the x87 lines.
+    MID_HOOKS[0x5a0f82] = "rn_frame_ms"
+    # The interface's string from char* (0x486bf0): UTF-8 becomes the game's own 16-bit kind (0x486c60). zword and REA + Ghidra agree
+    # (evidence ids in census/lang/NATIVE.md).
+    MID_HOOKS[0x486c19] = "rn_text_room"
+    MID_HOOKS[0x486c54] = "rn_text_wide"
+    MID_HOOKS[0x758cf9] = "rn_language_voice"             # FMOD System::createSound: the same clip in the player's language
+    # host/fast.c: DynamicCubeEnvMap 6-face loop time-slicing (1 face per call under RN_CUBEMAP_DIV; quality untouched).
+    MID_HOOKS[0x1763208] = "rn_cubemap_loop_enter"
+    MID_HOOKS[0x176367b] = "rn_cubemap_loop_exit"
 NO_RETURN = set()
 
 

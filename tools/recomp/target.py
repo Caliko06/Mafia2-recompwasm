@@ -79,10 +79,17 @@ elif NAME == "gog":
             0x00e74a36: "rn_fast_ftol2",        # _ftol2 (ST(0)->EDX:EAX)
             0x006128a0: "rn_fast_inflate",      # zlib 1.2.3 inflate (cdecl; whole-stream calls, else lifted)
             0x00790817: "rn_fast_mp3_synth",    # FMOD MP3 polyphase synthesis filterbank (stdcall ret 0x10; SIMD128)
+            0x007947da: "rn_fast_mp3_decode",   # FMOD MP3 Layer III whole-frame decoder (host/mp3_fast.c; thiscall ret 8)
             0x01563fa0: "rn_fast_dlmalloc",     # dlmalloc 2.8.3 cdecl wrapper (Bonwick-Adams TLS magazine, RN_NO_ALLOC_MAG=1)
             0x01564050: "rn_fast_dlfree",       # dlfree 2.8.3 cdecl wrapper (Bonwick-Adams TLS magazine)
             0x01569f40: "rn_fast_dlmalloc_std4",# dlmalloc stdcall ret 4 thunk -> 0x01563fa0
             0x01569f50: "rn_fast_dlfree_std4",  # dlfree stdcall ret 4 thunk -> 0x01564050 (NULL-guarded)
+            0x00410300: "rn_fast_loki_alloc",      # Loki SmallObjAllocator::Allocate (TLS magazine + dlmalloc, RN_NO_LOKI_MAG=1)
+            0x00410260: "rn_fast_loki_fixed_alloc",# Loki FixedAllocator::Allocate (8 direct callers incl. CS-wrapped 0x1573de0)
+            0x0040edf0: "rn_fast_loki_dealloc",    # Loki SmallObjAllocator::Deallocate (incl. 42 E9 tail-jump sites)
+            0x0040def0: "rn_fast_loki_vicinity",   # Loki FixedAllocator::VicinityFind (pure leaf; 28/28 paired with 0x40e280)
+            0x0040e280: "rn_fast_loki_dodealloc",  # Loki FixedAllocator::DoDeallocate (eliminates cross-thread chunk-recycle race)
+            0x01762d50: "rn_fast_cubemap_render",  # C_Renderer::RenderDynamicCubeEnvMap (perf time-slice via RN_CUBEMAP_DIV)
         },
         "PhysXCore.dll": {
             0x101e19c0: "rn_fast_memcpy",       # memcpy (cdecl, overlap-safe)
@@ -92,7 +99,16 @@ elif NAME == "gog":
             0x101e5d50: "rn_fast_strcmp",       # strcmp (cdecl, returns -1/0/+1)
             0x101f8366: "rn_fast_strncmp",      # strncmp (cdecl, returns u8 diff)
             0x101e1d30: "rn_fast_ftol2_sse_px", # _ftol2_sse (ST(0)->EAX)
+            # 0x100cb060 (shape test) stays lifted: a native body is 1.06x the shipped wasm, less than its bridge costs
+            0x100cb4f0: "rn_ff_cylinder",       # force field function: cylindrical coordinates + linear kernel 0x100ce8b0
+            0x10005230: "rn_cloth_solve",       # cloth constraint solver (host/physx_cloth_solve.c)
+            0x1000b8a0: "rn_cloth_friction",    # friction against the touched body, its pose made once (host/physx_cloth_solve.c)
+            0x10011b50: "rn_cloth_selfc",       # cloth self-collision hash pass (host/physx_cloth_solve.c)
+            0x10006190: "rn_cloth_pass",        # cloth contact pass: shapes read once, box test inline (host/physx_cloth.c)
             # floor 0x101e1600 / ceil 0x101e23d0 stay direct-wasm (x2w_rs MathIntr::Floor/Ceil + direct fallback)
+        },
+        "APEX_IOFX.dll": {
+            0x10a164b0: "rn_iofx_spin",         # the roll of every effect particle after a step (host/iofx_spin.inc)
         },
     }
     # SSE and SSE2 present: mafia2.exe's own SIMD paths and the APEX/PhysX DLLs run SSE2 without asking CPUID; the Wine

@@ -5,22 +5,28 @@
 // Release cohorts (tools/site/canary.py; vars in wrangler.toml): STABLE is the build at the bucket root and the rollback,
 // CANARY a build uploaded under b/<CANARY>/ (publish.py --canary). Every visitor keeps one number m2r in 0..99 (cookie,
 // 1 year); each page load runs the canary when m2r < CANARY_PCT, so raising the percentage only moves visitors toward the
-// canary and 0 sends every new page load to STABLE. index.html pins the choice for that page in m2b (session cookie) and
-// the program (index.html, root *.js, out/*) follows m2b, so a running page never mixes builds. Game data, img, movies, ui,
+// canary and 0 sends every new page load to STABLE. Its index.html names its own folder b/<CANARY>/ as the base of every program
+// file, so a running page never mixes builds and never moves to another one. Game data, img, movies, ui,
 // the listing and the boot pack are shared. A tester's m2r=-1 runs the canary even at 0 %.
 // Both cohorts get the same anonymous session beacon (BEACON below, injected into index.html) posting to /t, stored in
 // the private bucket mafia2-telemetry by day; no address and no id that outlives the page are kept.
 import { ROBOTS_TXT, SITEMAP_XML, LLMS_TXT, INDEXNOW_KEY, HOW_IT_WORKS_HTML, HOW_IT_WORKS_MD, FAQ_HTML, FAQ_MD } from './seo_pages.js';
 
-const PROGRAM = p => p === 'index.html' || p.startsWith('out/') || /^[^/]+\.js$/.test(p);
+const VERSIONED = 'public, max-age=31536000, immutable';
 const cookie = (req, name) => (new RegExp(`(?:^|;\\s*)${name}=([\\w.-]+)`).exec(req.headers.get('cookie') || '') || [])[1];
-function cohort(req, env, path) {
+const DESKTOP = ua => /Windows NT|CrOS|Macintosh/.test(ua) && /Chrome\/|Firefox\//.test(ua) && !/Mobile|Android/.test(ua);
+// The cookie m2r chooses the release of a page load. After that the page's own address decides: a release that is not at the bucket root has
+// <base href="/b/<name>/"> in its index.html (tools/publish.py), so its scripts, workers and wasm all come from b/<name>/. A cookie used to pin
+// them, and another tab or a rollback could change it under a running page.
+function cohort(req, env) {
   const canary = env.CANARY || '';
-  if (path !== 'index.html') return cookie(req, 'm2b') === canary && canary ? canary : env.STABLE;
   let r = Number(cookie(req, 'm2r')), set = [];
   if (!Number.isInteger(r) || r < -1 || r > 99) { r = Math.floor(Math.random() * 100); set.push(`m2r=${r}; Path=/; Max-Age=31536000; Secure; SameSite=Lax`); }
-  const c = canary && r < Number(env.CANARY_PCT || 0) ? canary : env.STABLE;   // m2r=-1 < 0 %
-  set.push(`m2b=${c}; Path=/; Secure; SameSite=Lax`);
+  // CANARY_ON='desktop': the percentage counts only sure computers. iPad Safari says Macintosh and an Android tablet can say
+  // X11 Linux, so Mac Safari and Linux stay on STABLE. A tester (m2r=-1) always gets the canary.
+  const on = r === -1 || env.CANARY_ON !== 'desktop' || DESKTOP(req.headers.get('user-agent') || '');
+  const c = canary && on && r < Number(env.CANARY_PCT || 0) ? canary : env.STABLE;   // m2r=-1 < 0 %
+  set.push(`m2b=${c}; Path=/; Secure; SameSite=Lax`);       // a label for web/rum.js only; no file is chosen by it
   return { c, set, tester: r === -1 };
 }
 const BEACON = `(() => { try {
@@ -70,6 +76,7 @@ export default {
     try { path = decodeURIComponent(new URL(req.url).pathname.slice(1)) || 'index.html'; }
     catch { return new Response('bad path', { status: 400, headers: base }); }
     if (path === 't' && req.method === 'POST') return telemetry(req, env);
+    if (path === 'online') return onlinePresence(req, env, base);
     if (req.method !== 'GET' && req.method !== 'HEAD') return new Response('method not allowed', { status: 405, headers: base });
     // Crawlers & LLM search docs: robots.txt, sitemap.xml, llms.txt, /how-it-works/ (+ .md), /faq/ (+ .md).
     if (path === 'how-it-works' || path === 'faq') return Response.redirect(`https://mafia2.cc/${path}/`, 301);
@@ -102,10 +109,17 @@ export default {
       base.set('Content-Type', 'text/javascript'); base.set('Cache-Control', 'no-cache');
       return new Response(req.method === 'HEAD' ? null : BEACON, { headers: base });
     }
-    if (PROGRAM(path)) {
-      const k = cohort(req, env, path);
-      if (path === 'index.html') return page(req, env, k, base);
-      if (k !== env.STABLE) path = `b/${k}/${path}`;
+    // Only a full GET with a publisher tag is eligible. A query alone is never
+    // trusted: check the R2 ETag below before marking any program bytes immutable.
+    const tag = /^(b\/[\w.-]+\/)?out\//.test(path) && !req.headers.has('range') && /^[a-f0-9]{32}$/.test(u.searchParams.get('v'))
+      ? u.searchParams.get('v') : null;
+    if (path === 'index.html') return page(req, env, cohort(req, env), base);
+    // One release's page by its own address: web/release.js reloads there when the player's save or crash-recovery log belongs to it.
+    // A release that is gone sends the player to the site's choice, never to an error page.
+    const own = /^b\/([\w.-]+)\/index\.html$/.exec(path);
+    if (own) {
+      const res = await page(req, env, { c: own[1], tester: cohort(req, env).tester, set: [`m2b=${own[1]}; Path=/; Secure; SameSite=Lax`] }, base);
+      return res.status === 404 ? new Response(null, { status: 302, headers: { ...Object.fromEntries(base), Location: '/' + u.search, 'Cache-Control': 'no-store' } }) : res;
     }
     const rangeHeader = req.headers.get('range');
     let range = null;
@@ -129,10 +143,10 @@ export default {
     // Edge-cache immutable game/movie/img Range reads in Cloudflare caches.default (cuts R2 origin ~230ms TTFB -> ~20ms POP hit).
     const isImmutable = path.startsWith('game/') || path.startsWith('movies/') || path.startsWith('img/');
     const hasCond = req.headers.has('if-none-match') || req.headers.has('if-modified-since');
-    const canEdgeCache = isImmutable && !hasCond && (!range || (range.length !== undefined && range.length <= 24 * 1024 * 1024));
+    const canEdgeCache = (isImmutable || tag) && !hasCond && (!range || (range.length !== undefined && range.length <= 24 * 1024 * 1024));
     let cacheKey = null;
     if (canEdgeCache) {
-      const rTag = range ? `${range.offset}-${range.length}` : 'full';
+      const rTag = tag || (range ? `${range.offset}-${range.length}` : 'full');
       cacheKey = new Request(new URL(`/__r2c__/v1/${encodeURIComponent(path)}?r=${rTag}`, req.url).toString());
       const hit = await caches.default.match(cacheKey);
       if (hit) {
@@ -148,14 +162,16 @@ export default {
           const etag = hit.headers.get('etag');
           if (ct) h.set('Content-Type', ct);
           if (etag) h.set('ETag', etag);
-          h.set('Cache-Control', 'public, max-age=86400, immutable');
+          h.set('Cache-Control', tag ? VERSIONED : 'public, max-age=86400, immutable');
           h.set('Content-Length', String(len));
           let st = 200;
           if (range) {
             st = 206;
             h.set('Content-Range', `bytes ${off}-${off + len - 1}/${total}`);
           }
-          return new Response(hit.body, { status: st, headers: h });
+          const encoding = hit.headers.get('x-r2-encoding');
+          if (encoding) h.set('Content-Encoding', encoding);
+          return new Response(hit.body, { status: st, headers: h, encodeBody: encoding ? 'manual' : 'automatic' });
         }
         await caches.default.delete(cacheKey).catch(() => {});
       }
@@ -168,6 +184,10 @@ export default {
     if (!obj) return new Response('not found', { status: 404, headers });
     obj.writeHttpMetadata(headers);
     headers.set('ETag', obj.httpEtag);
+    const versioned = tag && obj.httpEtag === '"' + tag + '"';
+    if (versioned) headers.set('Cache-Control', VERSIONED);
+    else if (tag && path.startsWith('b/')) return new Response('another build', { status: 404, headers: base });     // never the bytes of another build
+    else if (tag) { cacheKey = null; headers.set('Cache-Control', 'no-cache'); }
     if (!headers.has('Cache-Control')) headers.set('Cache-Control', isImmutable ? 'public, max-age=86400, immutable' : 'no-cache');
     if (!obj.body) return new Response(null, { status: 304, headers });
     let status = 200, length = obj.size;
@@ -180,19 +200,21 @@ export default {
     }
     headers.set('Content-Length', String(length));
     let outBody = obj.body;
-    if (cacheKey && length > 0 && length <= 24 * 1024 * 1024 && !headers.has('Content-Encoding') && typeof obj.body.tee === 'function') {
+    if (cacheKey && length > 0 && length <= 24 * 1024 * 1024 && (versioned || !headers.has('Content-Encoding')) && typeof obj.body.tee === 'function') {
       const [b1, b2] = obj.body.tee();
       outBody = b1;
       const ch = new Headers({
-        'Cache-Control': 'public, max-age=86400, immutable',
+        'Cache-Control': versioned ? VERSIONED : 'public, max-age=86400, immutable',
         'Content-Length': String(length),
         'X-R2-Off': String(range ? range.offset : 0),
         'X-R2-Len': String(length),
         'X-R2-Total': String(obj.size),
       });
       if (headers.has('Content-Type')) ch.set('Content-Type', headers.get('Content-Type'));
+      // Store raw bytes. Restore Brotli metadata only when sending the manual response.
+      if (headers.has('Content-Encoding')) ch.set('X-R2-Encoding', headers.get('Content-Encoding'));
       if (obj.httpEtag) ch.set('ETag', obj.httpEtag);
-      ctx.waitUntil(caches.default.put(cacheKey, new Response(b2, { status: 200, headers: ch })));
+      ctx.waitUntil(caches.default.put(cacheKey, new Response(b2, { status: 200, headers: ch })).catch(() => {}));
     }
     // The wasm is stored as brotli bytes: hand them on as they are.
     return new Response(outBody, { status, headers, encodeBody: headers.has('Content-Encoding') ? 'manual' : 'automatic' });
@@ -201,7 +223,8 @@ export default {
 
 // index.html of the visitor's cohort, never cached (the cohort is chosen per page load), with the session beacon.
 async function page(req, env, k, base) {
-  const obj = await env.SITE.get(k.c !== env.STABLE ? `b/${k.c}/index.html` : 'index.html');
+  // ROOT: the release whose files lie at the bucket root. STABLE can name another one, so a promotion moves no file and keeps its players' saves.
+  const obj = await env.SITE.get(k.c !== (env.ROOT || env.STABLE) ? `b/${k.c}/index.html` : 'index.html');
   if (!obj) return new Response('not found', { status: 404, headers: base });
   base.set('Content-Type', 'text/html; charset=utf-8');
   base.set('Cache-Control', 'no-store');
@@ -260,4 +283,50 @@ async function telemetry(req, env) {
   for (const f of ['tst', 'load_ms', 'win', 'low30', 'frz', 'heap', 'read_ms', 'reads', 'saves', 'save_ms', 'save_err', 'silence', 'p50', 'p99', 'max', 'left']) out[f] = num(j[f]);
   await env.TELEM.put(name, JSON.stringify(out) + '\n');
   return new Response(null, { status: 204 });
+}
+
+// GET/POST /online: real-time global active player count via a single in-memory Durable Object (no disk writes, no PII).
+const ONLINE_TTL_MS = 90_000, ONLINE_MAX_IDS = 20_000, ONLINE_ID_RE = /^[a-zA-Z0-9_-]{8,24}$/;
+
+async function onlinePresence(req, env, base) {
+  if (req.method !== 'GET' && req.method !== 'POST') return new Response('method not allowed', { status: 405, headers: base });
+  base.set('Content-Type', 'application/json');
+  base.set('Cache-Control', 'no-store');
+  if (!env.ONLINE) return new Response('{"online":0}', { status: 503, headers: base });
+  try {
+    const stub = env.ONLINE.get(env.ONLINE.idFromName('global'));
+    const r = await stub.fetch(req);
+    return new Response(r.body, { status: r.status, headers: base });
+  } catch {
+    return new Response('{"online":0}', { status: 503, headers: base });
+  }
+}
+
+export class OnlinePresence {
+  constructor() { this.seen = new Map(); }
+  prune(now) {
+    for (const [id, ts] of this.seen) if (now - ts > ONLINE_TTL_MS) this.seen.delete(id);
+  }
+  async fetch(req) {
+    const now = Date.now();
+    if (req.method === 'GET') {
+      this.prune(now);
+      return new Response(JSON.stringify({ online: this.seen.size }), { headers: { 'Content-Type': 'application/json' } });
+    }
+    if (req.method !== 'POST') return new Response('method not allowed', { status: 405 });
+    const text = await req.text();
+    if (text.length > 128) return new Response('too large', { status: 413 });
+    let j;
+    try { j = JSON.parse(text); } catch { return new Response('bad json', { status: 400 }); }
+    if (!j || typeof j.id !== 'string' || !ONLINE_ID_RE.test(j.id)) return new Response('bad id', { status: 400 });
+    this.prune(now);
+    if (j.bye) {
+      this.seen.delete(j.id);
+    } else {
+      if (this.seen.has(j.id)) this.seen.delete(j.id);
+      else if (this.seen.size >= ONLINE_MAX_IDS) this.seen.delete(this.seen.keys().next().value);
+      this.seen.set(j.id, now);
+    }
+    return new Response(JSON.stringify({ online: this.seen.size }), { headers: { 'Content-Type': 'application/json' } });
+  }
 }

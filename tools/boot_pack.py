@@ -7,6 +7,10 @@
   boot_pack.py --ensure       the pack of this machine (tools/m2env.py: M2_PACK, M2_GAME, M2_PHYSX): rebuilt from the
                               tracked tools/boot.req when it is missing or older than the game folder. Prints its path,
                               or nothing (and one line on stderr) when there is no pack to serve.
+  boot_pack.py --packs OUT [--lean DIR]      every pack the page can ask for (serve_demo.py --packs OUT --lean DIR):
+                              boot.pack from tools/boot.req, street.<entry>.pack from tools/street.<entry>.req less what
+                              the boot pack holds, and with --lean the same two over the light preset's archives. A street
+                              pack's index is also beside it, street.<entry>.json.
 
 The data is each asked byte once, in first-asked order, so the page can use it while it streams in. It holds game bytes:
 keep it under build/, never in git. Saves are never packed.
@@ -38,11 +42,17 @@ def add(segs, off, end, pos, emit):
     return pos
 
 
-def build(requests, store, out):
-    listings = {"/game-files.json": store.listing_json, "/game-z.json": b'{"piece":1,"files":{}}'}
+def build(requests, store, out, lean=False, held=None):
+    """lean: an archive the light preset replaces is packed whole under its lean/ name (offsets of the original mean nothing in it).
+    held: header of a pack that comes before: what it has is left out."""
+    listings = {"/game-files.lean.json" if lean else "/game-files.json": store.lean_json if lean else store.listing_json, "/game-z.json": b'{"piece":1,"files":{}}'}
     files, sizes, stats, whole, chunks, pos, skipped = {}, {}, {}, {}, [], 0, 0
     for line in requests:
+        if lean and line == "/game-files.json":
+            line = "/game-files.lean.json"
         if line in listings:
+            if held:
+                continue
             if line not in whole:
                 whole[line] = [pos, len(listings[line])]
                 chunks.append(listings[line])
@@ -54,7 +64,13 @@ def build(requests, store, out):
         if hit is None:
             skipped += 1
             continue
+        if lean and "lean/" + key in store.entries:
+            key = "lean/" + key
+            hit, off, n = store.entries[key], 0, 1 << 40
         _, path, size = hit
+        off, n = int(off), int(n)
+        if held and covers(held["files"].get(key), off, min(off + n, size)):
+            continue
         sizes[key] = size
         stats[key] = path.stat().st_mtime_ns
 
@@ -63,7 +79,6 @@ def build(requests, store, out):
                 fp.seek(a)
                 chunks.append(fp.read(k))
 
-        off, n = int(off), int(n)
         pos = add(files.setdefault(key, []), off, min(off + n, size), pos, emit)
     header = json.dumps({"sizes": sizes, "mtimes": stats, "whole": whole,
                          "files": {k: [v for seg in segs for v in seg] for k, segs in files.items()}},
@@ -73,7 +88,37 @@ def build(requests, store, out):
         fp.write(b"RNPK" + struct.pack("<I", len(header)) + header)
         for c in chunks:
             fp.write(c)
+    if held:
+        out.with_suffix(".json").write_bytes(header)
     return {"files": len(files), "skipped": skipped, "header_bytes": len(header), "data_bytes": pos}
+
+
+def covers(flat, off, end):
+    for i in range(0, len(flat or ()), 3):
+        if flat[i] <= off < flat[i] + flat[i + 1]:
+            off = flat[i] + flat[i + 1]
+    return off >= end
+
+
+def head(pack):
+    with open(pack, "rb") as fp:
+        return json.loads(fp.read(struct.unpack("<4sI", fp.read(8))[1]))
+
+
+def packs(out, lean_dir):
+    import m2env
+    import serve_demo
+    store = serve_demo.DirAssetStore(m2env.GAME, serve_demo.game_mounts(m2env.existing(m2env.PHYSX)), exclude_prefixes=serve_demo.EXCLUDED_STORY_DLCS)
+    if lean_dir:
+        store.add_lean(lean_dir)
+    tools = m2env.ROOT / "tools"
+    for lean in (False, True)[:2 if lean_dir else 1]:
+        tag = ".lean" if lean else ""
+        first = out / f"boot{tag}.pack"
+        print(first.name, json.dumps(build((tools / "boot.req").read_text().splitlines(), store, first, lean)))
+        for req in sorted(tools.glob("street.*.req")):
+            to = out / f"{req.stem}{tag}.pack"
+            print(to.name, json.dumps(build(req.read_text().splitlines(), store, to, lean, head(first))))
 
 
 def stale(pack, store):
@@ -102,7 +147,7 @@ def ensure():
     if not (m2env.GAME / "pc").is_dir():
         return print(f"boot_pack: no game folder at {m2env.GAME}: no boot pack", file=sys.stderr)
     px = m2env.existing(m2env.PHYSX)
-    store = serve_demo.DirAssetStore(m2env.GAME, {"_physx": px} if px else None, exclude_prefixes=serve_demo.EXCLUDED_STORY_DLCS)
+    store = serve_demo.DirAssetStore(m2env.GAME, serve_demo.game_mounts(px), exclude_prefixes=serve_demo.EXCLUDED_STORY_DLCS)
     try:
         why = stale(pack, store) if pack.is_file() else "missing"
     except (ValueError, KeyError, struct.error):
@@ -121,6 +166,12 @@ def main():
     import serve_demo
     if sys.argv[1:] == ["--ensure"]:
         return ensure()
+    if sys.argv[1:2] == ["--packs"]:
+        p = argparse.ArgumentParser()
+        p.add_argument("--packs", type=Path, required=True)
+        p.add_argument("--lean", type=Path)
+        args = p.parse_args()
+        return packs(args.packs, args.lean)
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("requests", type=Path)
     p.add_argument("--dir", type=Path, required=True)

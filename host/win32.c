@@ -1,4 +1,5 @@
 #define _GNU_SOURCE                 // strnlen, strtok_r, strdup, clock_gettime, nanosleep, strcasestr under -std=c11 (emcc/musl)
+#include <math.h>
 #include <stdatomic.h>
 // kernel32/user32/advapi32/winmm... as documented by Microsoft. We present Windows XP SP2, one CPU,
 // code page 1252, the game installed at C:\MafiaII (exe at C:\MafiaII\pc\mafia2.exe). Ported from Max Payne 2's host.
@@ -438,6 +439,20 @@ static void image_hole(uint32_t lo, uint32_t hi) {
     hole_lo = hole_hw = lo; hole_hi = hi;
     regions[nregions++] = (Region){lo, hi - lo, 0, 4, 1};
 }
+// The game's two TinyAlloc pools reserve 128 MB each and commit at most 4 MB of it: the grow step (mafia2 0x622a10) commits
+// one page at base + used only while used < cap ([pool+0xc], 0x622a47), then falls back to the game's central allocator.
+// The window (x2w_rs_build.py --compact-mem, --mobile-mem) has no room for 248 MB of dead address space, so the constructor's reserve
+// argument becomes the cap. It must change in the guest, not only here: free and realloc take [base, base + reserve) as the
+// pool's own (0x625672..0x625680, [pool+8]), so a shorter region behind the old value would send foreign blocks to the pool.
+#define TINY_POOL_WINDOW (1536u << 20)      // 1,536 MiB and up keep the original reservation
+static void tiny_pool_args(Ctx *c, uint32_t esp) {     // at 0x6234d0, thiscall: [esp] return, +4 reserve, +8 cap
+    uint32_t reserve = ld(c, esp + 4, 4), cap = (ld(c, esp + 8, 4) + 0xffffu) & ~0xffffu;
+    if (c->memsz >= TINY_POOL_WINDOW || !cap || cap >= reserve) return;
+    st(c, esp + 4, cap, 4);
+    rn_log("tiny pool: reserve %u -> %u KB (cap)", reserve >> 10, cap >> 10);
+}
+void rn_tiny_pool(Ctx *c) { tiny_pool_args(c, c->r[ESP]); }
+#include "language.inc"
 static uint32_t va_reused_cnt, va_released_cnt;
 static Region *region_at(uint32_t a) {
     for (int k = 0; k < nregions; k++)
@@ -539,6 +554,7 @@ static void region_release(Region *r) {
 // save left out (snap_load), so a fresh break extension reads zeroes there as on Windows. Quick Save skips these ranges.
 // Fills [lo, hi) page-aligned pairs sorted by lo; returns how many.
 static int dead_cmp(const void *a, const void *b) { uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b; return x < y ? -1 : x > y; }
+uint32_t *win32_heap(uint32_t *lo) { *lo = heap_base; return &brk_ptr; }        // where the heap's end is kept
 int win32_dead_ranges(uint32_t (*out)[2], int max) {
     int n = 0;
     uint32_t brk = (brk_ptr + 0xfffu) & ~0xfffu;
@@ -639,6 +655,8 @@ void virtual_free(uint32_t base) {
 #define MAX_HANDLES 4096
 static Handle handles[MAX_HANDLES];
 static uint32_t handles_peak;
+static uint32_t handle_born[MAX_HANDLES];      // counts the objects each slot has held. Host only: a wait outlives its handle (host/threads.c), a slot is reused
+uint32_t handle_birth(uint32_t h) { uint32_t k = (h - 0x100) / 4; return get_handle(h) ? 1 + __atomic_load_n(&handle_born[k], __ATOMIC_ACQUIRE) : 0; }   // never 0 for a live one: a restored save brings handles, not this count
 uint32_t new_handle(int kind) {
     uint32_t live = 0;
     int free_k = -1;
@@ -648,6 +666,7 @@ uint32_t new_handle(int kind) {
     }
     if (free_k >= 0) {
         memset(&handles[free_k], 0, sizeof handles[free_k]);
+        __atomic_add_fetch(&handle_born[free_k], 1, __ATOMIC_RELEASE);
         handles[free_k].kind = kind;
         if (live + 1 > handles_peak) handles_peak = live + 1;
         return 0x100 + 4 * (uint32_t)free_k;
@@ -828,26 +847,52 @@ void narrow_z(Ctx *c, uint32_t w, char *s, size_t cap) {
     }
     s[k] = 0;
 }
+// One UTF-8 character of s (n bytes left) into *w; its length, or 0 when the bytes are not one of two or three bytes.
+static uint32_t utf8_get(const uint8_t *s, uint32_t n, uint32_t *w) {
+    if (s[0] < 0x80) { *w = s[0]; return 1; }
+    if (s[0] >= 0xc2 && s[0] < 0xe0 && n > 1 && (s[1] & 0xc0) == 0x80) { *w = (s[0] & 31u) << 6 | (s[1] & 63u); return 2; }
+    if ((s[0] & 0xf0) == 0xe0 && n > 2 && (s[1] & 0xc0) == 0x80 && (s[2] & 0xc0) == 0x80) {
+        *w = (s[0] & 15u) << 12 | (s[1] & 63u) << 6 | (s[2] & 63u);
+        return *w >= 0x800 && (*w < 0xd800 || *w > 0xdfff) ? 3 : 0;
+    }
+    return 0;
+}
 static uint32_t MultiByteToWideChar_(Ctx *c) {
-    uint32_t src = ARG(2), n = ARG(3), dst = ARG(4), dn = ARG(5);
+    uint32_t cp = ARG(0), src = ARG(2), n = ARG(3), dst = ARG(4), dn = ARG(5), out = 0;
     if ((int32_t)n == -1) n = gstrlen(c, src) + 1;
-    if (!dn) return n;
-    if (dn < n) { set_error(c, 122); return 0; }
-    for (uint32_t k = 0; k < n; k++) st(c, dst + 2 * k, to_wide((uint8_t)G(src)[k]), 2);
-    return n;
+    const uint8_t *s = (const uint8_t *)G(src);
+    for (uint32_t k = 0, w, len; k < n; k += len, out++) {
+        if (cp != 65001) { w = to_wide(s[k]); len = 1; }
+        else if (!(len = utf8_get(s + k, n - k, &w))) { w = 0xfffd; len = 1; }
+        if (!dn) continue;
+        if (out == dn) { set_error(c, 122); return 0; }
+        st(c, dst + 2 * out, w, 2);
+    }
+    return out;
 }
 static uint32_t WideCharToMultiByte_(Ctx *c) {
-    uint32_t src = ARG(2), n = ARG(3), dst = ARG(4), dn = ARG(5), used = ARG(7);
+    uint32_t cp = ARG(0), src = ARG(2), n = ARG(3), dst = ARG(4), dn = ARG(5), used = ARG(7), out = 0;
     if ((int32_t)n == -1) { n = 0; while (ld(c, src + 2 * n, 2)) n++; n++; }
     if (used) st(c, used, 0, 4);
-    if (!dn) return n;
-    if (dn < n) { set_error(c, 122); return 0; }
     for (uint32_t k = 0; k < n; k++) {
-        int b = to_narrow((uint16_t)ld(c, src + 2 * k, 2));
-        if (b < 0) { b = '?'; if (used) st(c, used, 1, 4); }
-        G(dst)[k] = (char)b;
+        uint32_t w = ld(c, src + 2 * k, 2), len = 1;
+        uint8_t b[3];
+        if (cp == 65001) {
+            if (w < 0x80) b[0] = (uint8_t)w;
+            else if (w < 0x800) { b[0] = 0xc0 | w >> 6; b[1] = 0x80 | (w & 63); len = 2; }
+            else { b[0] = 0xe0 | w >> 12; b[1] = 0x80 | (w >> 6 & 63); b[2] = 0x80 | (w & 63); len = 3; }
+        } else {
+            int v = to_narrow((uint16_t)w);
+            if (v < 0) { v = '?'; if (used) st(c, used, 1, 4); }
+            b[0] = (uint8_t)v;
+        }
+        if (dn) {
+            if (out + len > dn) { set_error(c, 122); return 0; }
+            memcpy(G(dst) + out, b, len);
+        }
+        out += len;
     }
-    return n;
+    return out;
 }
 // CT_CTYPE1 for UTF-16 code units below 0x100 (Latin-1); others are reported as 0.
 static uint16_t ctype1(uint32_t w) {
@@ -1037,10 +1082,19 @@ static int locale_number(Ctx *c, uint32_t type, uint32_t buf, uint32_t n, uint32
     *ret = chars;
     return 1;
 }
+// LOCALE_ILANGUAGE of LOCALE_USER_DEFAULT, asked once by the game (0x1872050): its table 0x44d760 gives a new player miles or
+// kilometres by country. The rest of the program's locale questions come from the C runtime and stay English (US).
+// Spanish is Mexico: the table has no entry for Spain (its number 40 is past the end) and would give miles.
+static const char *user_language(void) {
+    static const char *const by[][2] = {{"de", "0407"}, {"fr", "040c"}, {"it", "0410"}, {"spa", "080a"}, {"pl", "0415"}, {"cz", "0405"}, {"ru", "0419"}};
+    const char *l = getenv("RN_LANG");
+    for (size_t k = 0; l && k < sizeof by / sizeof *by; k++) if (!strcmp(l, by[k][0])) return by[k][1];
+    return "0409";
+}
 static uint32_t GetLocaleInfoA_(Ctx *c) {
     uint32_t type = ARG(1), buf = ARG(2), n = ARG(3), r;
     if (locale_number(c, type, buf, n, 4, &r)) return r;
-    const char *s = locale_info(type);
+    const char *s = type == 1 && ARG(0) == 0x400u ? user_language() : locale_info(type);
     if (!s) { rn_halt(c, "GetLocaleInfoA type %08x", type); return 0; }
     uint32_t len = (uint32_t)strlen(s) + 1;
     if (!n) return len;
@@ -1330,74 +1384,11 @@ static uint32_t IsProcessorFeaturePresent_(Ctx *c) {
 }
 // A tight loop at one return address can consume the entire 20 ms ticket.
 // Hand off early only with a queued peer. Preserve every real QPC timestamp.
-// RN_CLKHIST=1 (GEN-0 step 0, measurement only): per caller return address, clock reads and the time between reads
-// that come from the same return address on the same thread less than 50 us apart ("hot": a busy wait's iterations).
-// hot_us per window ~ CPU burnt polling at that site. Logged every 600 Presents; off = one predictable branch.
-#define CLKH_N 2048u
-static struct { _Atomic uint32_t ra, ra2, calls, hot, tidx; _Atomic uint64_t hot_us; } clkh[CLKH_N];
-static int clkh_on = -1;
-static _Atomic uint32_t clkh_dump_at = 600;
-static uint64_t clkh_t0;
-typedef struct { uint32_t ra, ra2, calls, hot, tidx; uint64_t hot_us; } ClkhRow;
-static int clkh_cmp(const void *x, const void *y) {
-    const ClkhRow *a = x, *b = y;
-    return a->hot_us != b->hot_us ? (b->hot_us > a->hot_us ? 1 : -1) : (b->calls > a->calls) - (b->calls < a->calls);
-}
-static void clkh_dump(uint64_t now) {
-    static ClkhRow rows[CLKH_N];
-    uint32_t n = 0; uint64_t tot_hot = 0, tot_calls = 0;
-    for (uint32_t i = 0; i < CLKH_N; i++) {
-        uint32_t ra = atomic_load_explicit(&clkh[i].ra, memory_order_relaxed);
-        if (!ra) continue;
-        ClkhRow r = { ra, atomic_load_explicit(&clkh[i].ra2, memory_order_relaxed), atomic_exchange_explicit(&clkh[i].calls, 0, memory_order_relaxed),
-                      atomic_exchange_explicit(&clkh[i].hot, 0, memory_order_relaxed),
-                      atomic_load_explicit(&clkh[i].tidx, memory_order_relaxed),
-                      atomic_exchange_explicit(&clkh[i].hot_us, 0, memory_order_relaxed) };
-        if (!r.calls) continue;
-        tot_hot += r.hot_us; tot_calls += r.calls; rows[n++] = r;
-    }
-    double wall = clkh_t0 && now > clkh_t0 ? (double)(now - clkh_t0) : 1.0;
-    clkh_t0 = now;
-    qsort(rows, n, sizeof *rows, clkh_cmp);
-    rn_log("CLKHIST window %.2f s: %llu clock reads (%.0f/s) from %u sites; hot (same RA, <50 us apart) %.1f ms = %.1f%% of one core",
-           wall / 1e6, (unsigned long long)tot_calls, tot_calls / (wall / 1e6), n, tot_hot / 1e3, 100.0 * tot_hot / wall);
-    for (uint32_t i = 0; i < n && i < 20; i++) {
-        int img = image_of(rows[i].ra);
-        rn_log("CLKHIST  #%02u %s!0x%08x <- 0x%08x tidx %u: %u reads (%.0f/s), %u hot, hot %.1f ms (%.2f%% core)",
-               i + 1, img >= 0 ? rn_images[img].name : "?", rows[i].ra, rows[i].ra2, rows[i].tidx, rows[i].calls, rows[i].calls / (wall / 1e6),
-               rows[i].hot, rows[i].hot_us / 1e3, 100.0 * rows[i].hot_us / wall);
-    }
-}
-static void clkh_add(uint32_t ra, uint32_t ra2, uint64_t now) {
-    static __thread uint32_t t_ra;
-    static __thread uint64_t t_us;
-    uint32_t key = ra ^ (ra2 * 0x9e3779b1u);
-    uint32_t hot = key == t_ra && now >= t_us && now - t_us < 50u;
-    uint64_t gap = hot ? now - t_us : 0;
-    t_ra = key; t_us = now;
-    uint32_t i = (key * 2654435761u) >> 21;
-    for (uint32_t probe = 0; probe < 64; probe++, i = (i + 1) & (CLKH_N - 1)) {
-        uint32_t cur = atomic_load_explicit(&clkh[i].ra, memory_order_relaxed);
-        if (cur && (cur != ra || atomic_load_explicit(&clkh[i].ra2, memory_order_relaxed) != ra2)) continue;
-        if (!cur) {
-            uint32_t z = 0;
-            if (!atomic_compare_exchange_strong(&clkh[i].ra, &z, ra)) { i = (i + CLKH_N - 1) & (CLKH_N - 1); continue; }   // retry this slot
-            atomic_store_explicit(&clkh[i].ra2, ra2, memory_order_relaxed);
-            atomic_store_explicit(&clkh[i].tidx, (uint32_t)threads_self_index(), memory_order_relaxed);
-        }
-        atomic_fetch_add_explicit(&clkh[i].calls, 1, memory_order_relaxed);
-        if (hot) { atomic_fetch_add_explicit(&clkh[i].hot, 1, memory_order_relaxed); atomic_fetch_add_explicit(&clkh[i].hot_us, gap, memory_order_relaxed); }
-        break;
-    }
-    uint32_t at = atomic_load_explicit(&clkh_dump_at, memory_order_relaxed);
-    if (__builtin_expect(rn_telem.presents >= at, 0) && atomic_compare_exchange_strong(&clkh_dump_at, &at, at + 600)) clkh_dump(now);
-}
 // rn_par: a guest spin-wait polling the clock at one return address (e.g. the frame limiter's QPC loop) is
 // parked briefly instead of burning a core; the timestamp returned is read after the park, so time never jumps.
 static uint64_t guest_clock(Ctx *c) {
     static __thread uint32_t last, streak, clk_batch, loop_ra, loop_streak;
     static __thread uint64_t loop_us;
-    if (__builtin_expect(clkh_on < 0, 0)) { const char *e = getenv("RN_CLKHIST"); clkh_on = e && *e == '1'; }
     if (__builtin_expect(++clk_batch >= 256, 0)) {
         __c11_atomic_fetch_add((_Atomic uint32_t *)&rn_telem.clock_calls, clk_batch, __ATOMIC_RELAXED);
         clk_batch = 0;
@@ -1409,14 +1400,25 @@ static uint64_t guest_clock(Ctx *c) {
     }
     uint64_t now = now_us();
     if (rn_par && !rn_hl_held && !rn_gil_off && !rn_vclock() && !rn_ffwd_on()) {
-        // Distinguish real spin-waits from normal calls routed through a shared QPC wrapper (e.g. mafia2!0x00f38d80):
-        // fold the caller slot at [esp+4] into the key and require tight (<15 us) back-to-back reads.
-        uint32_t key = ra ^ (ld(c, c->r[ESP] + 4, 4) * 2654435761u);
+        // Distinguish real spin-waits from normal calls routed through shared QPC wrappers in mafia2.exe
+        // (each passes &local_8 at [esp+4], colliding distinct callers at equal stack depth):
+        //   0x00f38d80 (ret 0x00f38d8d) / 0x00f38b00 (ret 0x00f38b0d): sub esp,8; push eax; call [QPC]        -> [esp+16]
+        //   0x00f38ad0 (ret 0x00f38ae1) / 0x00f38cd0 (ret 0x00f38ce1): sub esp,8; push esi; push eax; call    -> [esp+20]
+        //   0x0132bdf0 (ret 0x0132bdf7):                               push ecx; call [QPC]; ret              -> [esp+8]
+        //   0x0132be00 (ret 0x0132be11):                               sub esp,16; push esi; push eax; call   -> [esp+28]
+        //   0x00773eea (ret 0x00773efa):                               push ebp; mov ebp,esp; sub esp,16; ... -> [esp+28]
+        uint32_t ra2;
+        if (ra == 0x00f38d8du || ra == 0x00f38b0du) ra2 = ld(c, c->r[ESP] + 16, 4);
+        else if (ra == 0x00f38ae1u || ra == 0x00f38ce1u) ra2 = ld(c, c->r[ESP] + 20, 4);
+        else if (ra == 0x0132bdf7u) ra2 = ld(c, c->r[ESP] + 8, 4);
+        else if (ra == 0x0132be11u || ra == 0x00773efau) ra2 = ld(c, c->r[ESP] + 28, 4);
+        else ra2 = ld(c, c->r[ESP] + 4, 4);
+        uint32_t key = ra ^ (ra2 * 2654435761u);
         if (key == loop_ra && now >= loop_us && now - loop_us < 15) {
             if (++loop_streak >= 128) {
                 loop_streak = 0;
                 win32_clock_sync();
-                host_park_us(100);
+                host_nap(100);
                 win32_clock_sync();
                 now = now_us();
             }
@@ -1425,18 +1427,6 @@ static uint64_t guest_clock(Ctx *c) {
             loop_streak = 0;
         }
         loop_us = now;
-    }
-    // Gaps use the real monotonic clock: now_us() coalesces 15 of 16 reads into +250 ns steps (real_ns above).
-    if (__builtin_expect(clkh_on > 0, 0)) {
-        uint64_t r = real_ns_mono() / 1000; if (!clkh_t0) clkh_t0 = r;
-        uint32_t esp = c->r[ESP], ra2 = 0;
-        for (uint32_t k = 1; k <= 24 && !ra2; k++) {          // skip the wrapper's locals and args: first dword after a call insn
-            uint32_t v = ld(c, esp + 4 * k, 4);
-            if (image_of(v) < 0 || v < 0x400010u) continue;
-            uint8_t b5 = (uint8_t)ld(c, v - 5, 1), b6 = (uint8_t)ld(c, v - 6, 1), m5 = (uint8_t)ld(c, v - 5, 1), b2 = (uint8_t)ld(c, v - 2, 1), m1 = (uint8_t)ld(c, v - 1, 1);
-            if (b5 == 0xe8 || (b6 == 0xff && (m5 & 0x38) == 0x10) || (b2 == 0xff && (m1 & 0x38) == 0x10)) ra2 = v;
-        }
-        clkh_add(ld(c, esp, 4), ra2, r);
     }
     return now;
 }
@@ -1453,8 +1443,30 @@ static uint32_t InterlockedPushEntrySList_(Ctx *c) {
 }
 static uint32_t InterlockedFlushSList_(Ctx *c) { uint32_t h = ARG(0), old = ld(c, h, 4); st(c, h, 0, 4); st(c, h + 4, 0, 2); return old; }
 static void reg_flush_due(uint64_t now);
+// The frame governor 0x5a0e70 takes dt from one clock read (returns to 0x5a0e80 through the wrapper 0xf38d80). On a PC a
+// blocking Present wakes it on the display's own beat; here it wakes 3 ms early or late (worker scheduling), so evenly shown
+// pictures hold uneven steps of motion. Only this read snaps to the display's beat: phase-locked, a late frame counts its
+// whole refreshes, and real time is followed (never more than 1.25 periods apart). RN_FRAMECLOCK=0 turns it off.
+extern uint32_t gpu_display_us(void);
+static uint64_t frame_clock(uint64_t now) {
+    static int on = -1; static double v, P = 1e6 / 60; static uint32_t n_f; static double s_in, s_out, l_now, l_v;
+    if (on < 0) { const char *e = getenv("RN_FRAMECLOCK"); on = !(e && *e == '0'); }
+    double t = (double)now, d = t - v;
+    if (!on) return now;
+    uint32_t D = gpu_display_us(); if (!D) return now;                                         // no screen beat known: the clock as it is
+    static uint32_t D0; if (D != D0) { D0 = D; P = D; v = 0; }
+    if (v == 0 || d > 6 * P || d < -1.25 * P) { v = l_v = l_now = t; return now; }         // start, load, pause: real time
+    double n = floor(d / P + 0.5); if (n < 1) n = 1;
+    double p = v + n * P, e = t - p;
+    if (e < -1.25 * P) p = v + 1000 > t ? v + 1000 : t; else { p += 0.03 * e; if (n == 1 && fabs(e) < 0.3 * P) { P += 0.0005 * e; if (P < .99 * D) P = .99 * D; if (P > 1.01 * D) P = 1.01 * D; } }
+    v = p;
+    double a = t - l_now - P * n, b = v - l_v - P * n; s_in += a * a; s_out += b * b; l_now = t; l_v = v;
+    if (++n_f % 600 == 0) { rn_log("FRAMECLOCK: dt sd %.2f ms in, %.2f ms out, phase %.2f ms, period %.3f ms", sqrt(s_in / 600) / 1e3, sqrt(s_out / 600) / 1e3, e / 1e3, P / 1e3); s_in = s_out = 0; }
+    return (uint64_t)v;
+}
 static uint32_t QueryPerformanceCounter_(Ctx *c) {
     uint64_t now = guest_clock(c);
+    if (__builtin_expect(ld(c, c->r[ESP], 4) == 0x00f38d8du && ld(c, c->r[ESP] + 16, 4) == 0x005a0e80u, 0) && !rn_vclock() && !rn_ffwd_on()) { st64(c, ARG(0), frame_clock(now)); return 1; }
     st64(c, ARG(0), now);
     reg_flush_due(now);
     return 1;
@@ -3194,7 +3206,18 @@ static uint32_t RtlUnwind_(Ctx *c) {
 static uint32_t UnhandledExceptionFilter_(Ctx *c) {
     uint32_t rec = ld(c, ARG(0), 4);
     c->halt_at = ld(c, rec + 12, 4);
-    rn_halt(c, "UnhandledExceptionFilter: exception %08x %s", ld(c, rec, 4), eh_name(c, rec));
+    // Who asked for it: `at` alone is the C runtime's abort() for every bad free. The field report carries this line.
+    char from[80] = "";
+    uint32_t hi = ld(c, c->fs + 4, 4);
+    int n = 0;
+    for (uint32_t a = c->r[ESP]; a + 4 <= hi && n < 7; a += 4) {
+        uint32_t v = ld(c, a, 4);
+        if (v < 0x401006 || v >= 0x18e0000 || image_of(v) < 0) continue;       // mafia2.exe code
+        const uint8_t *p = c->mem + v;                                          // after a call: e8 rel32, ff /2 reg or [reg+disp8]
+        if (p[-5] == 0xe8 || (p[-2] == 0xff && (p[-1] & 0x38) == 0x10) || (p[-3] == 0xff && (p[-2] & 0x38) == 0x10))
+            n += 1, snprintf(from + strlen(from), sizeof from - strlen(from), " %x", v);
+    }
+    rn_halt(c, "UnhandledExceptionFilter: exception %08x%s%s from%s", ld(c, rec, 4), *eh_name(c, rec) ? " " : "", eh_name(c, rec), from);
     return 0;
 }
 static uint32_t TerminateProcess_(Ctx *c) { rn_halt(c, "TerminateProcess(%u): the game quit", ARG(1)); return 0; }
@@ -3735,8 +3758,7 @@ void win32_init(Ctx *c, uint32_t image_size) {
     atomic_fetch_add_explicit(&t0_gen, 1, memory_order_release);
     heap_base = HEAP_LO;
     heap_limit = c->memsz;
-    const char *compact = getenv("RN_COMPACT");
-    if ((compact && !strcmp(compact, "1")) || c->memsz <= (320u << 20)) {
+    if (c->memsz <= (320u << 20)) {
         // The executable and the first rebased DLL leave a gap for the heap.
         // VirtualAlloc and thread stacks still grow down from the top, above every image.
         uint32_t base = (rn_images[0].base + image_size + 0xffffu) & ~0xffffu;
@@ -3793,13 +3815,16 @@ int win32_snap_save(FILE *f) {
     SNAP_W(f, heap_base); SNAP_W(f, heap_limit); SNAP_W(f, bins); SNAP_W(f, bin_mask);
     SNAP_W(f, nregions); fwrite(regions, sizeof *regions, (size_t)nregions, f);
     fwrite(commit_map, 1, g_ctx->memsz >> 15, f);
-    uint32_t hsz = sizeof(Handle);
-    SNAP_W(f, hsz);
+    uint32_t hsz = (uint32_t)sizeof(Handle) | 0x80000000u, nlive = 0;
+    for (int k = 0; k < MAX_HANDLES; k++) if (handles[k].kind != H_FREE) nlive++;
+    SNAP_W(f, hsz); SNAP_W(f, nlive);
     for (int k = 0; k < MAX_HANDLES; k++) {
+        if (handles[k].kind == H_FREE) continue;
+        uint32_t ki = (uint32_t)k;
         Handle h = handles[k];
         h.thread = (struct Thread *)(uintptr_t)(h.thread ? threads_index(h.thread) : 0);
         h.dir = NULL;
-        SNAP_W(f, h);
+        SNAP_W(f, ki); SNAP_W(f, h);
     }
     SNAP_W(f, atoms); SNAP_W(f, atom_refs); SNAP_W(f, loaded_as); SNAP_W(f, sections); SNAP_W(f, nsections);
     SNAP_W(f, com_init); SNAP_W(f, heap); SNAP_W(f, locale_str); SNAP_W(f, exc_filter); SNAP_W(f, error_mode);
@@ -3840,10 +3865,29 @@ int win32_snap_load(FILE *f, Ctx *c) {
         if (!regions[k].free && regions[k].base < hole_hi && regions[k].base + regions[k].size > hole_hw) hole_hw = regions[k].base + regions[k].size;
     memset(commit_map, 0, sizeof commit_map);
     if (fread(commit_map, 1, c->memsz >> 15, f) != (c->memsz >> 15)) return 0;
-    if (!SNAP_R(f, hsz) || hsz != sizeof(Handle)) return 0;
-    for (int k = 0; k < MAX_HANDLES; k++) {
-        if (!SNAP_R(f, handles[k])) return 0;
-        handles[k].thread = threads_at((int)(uintptr_t)handles[k].thread);
+    if (!SNAP_R(f, hsz)) return 0;
+    int h_sparse = (hsz & 0x80000000u) != 0;
+    if ((hsz & 0x7fffffffu) != sizeof(Handle)) return 0;
+    if (h_sparse) {
+        memset(handles, 0, sizeof handles);
+        uint32_t nlive = 0;
+        if (!SNAP_R(f, nlive) || nlive > MAX_HANDLES) return 0;
+        for (uint32_t i = 0; i < nlive; i++) {
+            uint32_t k = 0;
+            if (!SNAP_R(f, k) || k >= MAX_HANDLES || !SNAP_R(f, handles[k])) return 0;
+            handles[k].thread = threads_at((int)(uintptr_t)handles[k].thread);
+            atomic_store_explicit(&handles[k].sync_waiters, 0u, memory_order_relaxed);
+            atomic_store_explicit(&handles[k].gm_waiters, 0u, memory_order_relaxed);
+            atomic_store_explicit(&handles[k].sync_closing, 0u, memory_order_relaxed);
+        }
+    } else {
+        for (int k = 0; k < MAX_HANDLES; k++) {
+            if (!SNAP_R(f, handles[k])) return 0;
+            handles[k].thread = threads_at((int)(uintptr_t)handles[k].thread);
+            atomic_store_explicit(&handles[k].sync_waiters, 0u, memory_order_relaxed);
+            atomic_store_explicit(&handles[k].gm_waiters, 0u, memory_order_relaxed);
+            atomic_store_explicit(&handles[k].sync_closing, 0u, memory_order_relaxed);
+        }
     }
     if (!SNAP_R(f, atoms) || !SNAP_R(f, atom_refs) || !SNAP_R(f, loaded_as) || !SNAP_R(f, sections) || !SNAP_R(f, nsections) ||
         !SNAP_R(f, com_init) || !SNAP_R(f, heap) || !SNAP_R(f, locale_str) || !SNAP_R(f, exc_filter) || !SNAP_R(f, error_mode) ||

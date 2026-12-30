@@ -16,10 +16,12 @@ import http.server
 import json
 import os
 import re
+import select
 import socket
 import ssl
 import subprocess
 import threading
+import time
 import urllib.parse
 import zipfile
 from pathlib import Path
@@ -35,7 +37,7 @@ EXCLUDED_STORY_DLCS = (
     "pc/dlcs/cnt_betrayal_of_jimmy/",
     "pc/dlcs/cnt_jimmys_vendetta/",
     "pc/dlcs/cnt_joes_adventures/",
-)
+) + tuple(os.environ.get("M2_HIDE", "").split())   # lab: also leave these prefixes out, to see what the game does without them
 EXCLUDED_STORY_DLC_MOVIES = (
     "dlc_ja_",
     "dlc_rtr_",
@@ -146,30 +148,56 @@ class DirAssetStore:
         for prefix, top in [("", self.root)] + [(k + "/", v.resolve()) for k, v in (mounts or {}).items()]:
             if not top.is_dir():
                 continue
-            for d, dirs, names in os.walk(top, followlinks=True):
-                if self.exclude_prefixes:
-                    dp = Path(d).resolve()
-                    rel_dir = "" if dp == top else (prefix + dp.relative_to(top).as_posix() + "/")
-                    rel_dir_low = rel_dir.lower()
-                    dirs[:] = [
-                        sub
-                        for sub in dirs
-                        if not any((rel_dir_low + sub.lower() + "/").startswith(ex) for ex in self.exclude_prefixes)
-                    ]
-                for n in names:
-                    p = (Path(d) / n).resolve()
-                    if top not in p.parents:
-                        continue
-                    rel = prefix + p.relative_to(top).as_posix()
-                    low = rel.lower()
-                    if self.exclude_prefixes and any(low.startswith(ex) for ex in self.exclude_prefixes):
-                        continue
-                    sz = p.stat().st_size
-                    self.entries[low] = (rel, p, sz)
-                    rows.append((rel, sz))
+            prefix_low = prefix.lower()
+            stack = [(str(top), "", False)]
+            while stack:
+                cur_dir, rel_dir, via_link = stack.pop()
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        is_link = entry.is_symlink()
+                        if entry.is_dir(follow_symlinks=True):
+                            sub_rel = rel_dir + entry.name + "/"
+                            if self.exclude_prefixes:
+                                sub_low = prefix_low + sub_rel.lower()
+                                if any(sub_low.startswith(ex) for ex in self.exclude_prefixes):
+                                    continue
+                            stack.append((entry.path, sub_rel, via_link or is_link))
+                            continue
+                        if via_link or is_link:
+                            p = Path(entry.path).resolve()
+                            if top not in p.parents:
+                                continue
+                            rel = prefix + p.relative_to(top).as_posix()
+                            low = rel.lower()
+                            if self.exclude_prefixes and any(low.startswith(ex) for ex in self.exclude_prefixes):
+                                continue
+                            sz = p.stat().st_size
+                        else:
+                            rel = prefix + rel_dir + entry.name
+                            low = rel.lower()
+                            if self.exclude_prefixes and any(low.startswith(ex) for ex in self.exclude_prefixes):
+                                continue
+                            p = Path(entry.path)
+                            sz = entry.stat(follow_symlinks=False).st_size
+                        self.entries[low] = (rel, p, sz)
+                        rows.append((rel, sz))
         rows.sort(key=lambda r: r[0].lower())
         self.files = [[rel, sz] for rel, sz in rows]
         self.listing_json = json.dumps(self.files).encode("utf-8")
+        self.lean_json = b""
+
+    def add_lean(self, top: Path) -> None:
+        """The light preset's archives (tools/lean/lean.py): served at /game/lean/<path>, listed in /game-files.lean.json in place of
+        the originals as [path, size, "lean/" + path]."""
+        sizes = json.loads((top / "lean.json").read_text())
+        for rel, size in sizes.items():
+            if rel.lower() in self.entries:
+                self.entries["lean/" + rel.lower()] = ("lean/" + rel, top / rel, size)
+        rows = []
+        for rel, size in self.files:
+            hit = self.entries.get("lean/" + rel.lower())
+            rows.append([rel, hit[2], hit[0]] if hit else [rel, size])
+        self.lean_json = json.dumps(rows).encode("utf-8")
 
     def stat(self, rel: str) -> tuple[str, int] | None:
         hit = self.entries.get(rel.lstrip("/").lower())
@@ -192,6 +220,12 @@ class DirAssetStore:
             return size, fp.read(end - start + 1)
 
 
+def game_mounts(physx: Path | None) -> dict[str, Path]:
+    """Folders listed with the game's own: PhysX, and the languages of M2_LANG_DIR (its sds_<lang>/, tools/language.py)."""
+    langs = os.environ.get("M2_LANG_DIR")
+    return ({"_physx": physx} if physx else {}) | ({f"pc/{d.name}": d for d in sorted(Path(langs).glob("sds_*"))} if langs else {})
+
+
 def build_movies_index(
     movies_dir: Path | None,
     exclude_prefixes: tuple[str, ...] = EXCLUDED_STORY_DLC_MOVIES,
@@ -204,26 +238,45 @@ def build_movies_index(
     if not top.is_dir():
         return index
     excl = tuple(p.lower() for p in (exclude_prefixes or ()))
-    for d, _, names in os.walk(top, followlinks=True):
-        for n in names:
-            if not n.lower().endswith(".bkm"):
-                continue
-            p = (Path(d) / n).resolve()
-            if top not in p.parents or not p.is_file():
-                continue
-            rel = p.relative_to(top).as_posix().lower()
-            if excl and any(rel.startswith(ex) for ex in excl):
-                continue
-            index.setdefault(rel, p)
+    stack = [(str(top), "", False)]
+    while stack:
+        cur_dir, rel_dir, via_link = stack.pop()
+        with os.scandir(cur_dir) as it:
+            for entry in it:
+                is_link = entry.is_symlink()
+                if entry.is_dir(follow_symlinks=True):
+                    stack.append((entry.path, rel_dir + entry.name + "/", via_link or is_link))
+                    continue
+                if not entry.name.lower().endswith(".bkm"):
+                    continue
+                if via_link or is_link:
+                    p = Path(entry.path).resolve()
+                    if top not in p.parents or not p.is_file():
+                        continue
+                    rel = p.relative_to(top).as_posix().lower()
+                else:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    p = Path(entry.path)
+                    rel = (rel_dir + entry.name).lower()
+                if excl and any(rel.startswith(ex) for ex in excl):
+                    continue
+                index.setdefault(rel, p)
     return index
 
 
 def make_handler(store: ZipAssetStore | DirAssetStore, web_dir: Path, save_dir: Path, build_dir: Path,
                  pack: Path | None = None, record: Path | None = None,
-                 movies_index: dict[str, Path] | None = None, snap_dir: Path | None = None):
+                 movies_index: dict[str, Path] | None = None, snap_dir: Path | None = None,
+                 packs: Path | None = None):
     range_re = re.compile(r"^bytes=(\d+)-(\d*)$")
     snap_name_re = re.compile(r"^[A-Za-z0-9_.-]+\.(rnsnap|key)$")
     movies_map = movies_index or {}
+    cors_headers = (
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+        ("Access-Control-Allow-Headers", "Content-Type"),
+    )
 
     class DemoHandler(http.server.SimpleHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -556,8 +609,17 @@ def make_handler(store: ZipAssetStore | DirAssetStore, web_dir: Path, save_dir: 
                         self.wfile.write(chunk)
             return True
 
+        def do_OPTIONS(self) -> None:
+            route = urllib.parse.unquote(self.path.split("?", 1)[0].split("#", 1)[0])
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self) -> None:
             route = urllib.parse.unquote(self.path.split("?", 1)[0].split("#", 1)[0])
+            slow, _, ms = os.environ.get("M2_SLOW", "").partition(":")          # M2_SLOW=voices:900  answers those paths 900 ms late: a player far away
+            if slow and slow in route:
+                time.sleep(float(ms) / 1000)
             if route in ("/game-files.json", "/game-z.json"):
                 self._record(route)
             if route == "/game-z.json":
@@ -568,6 +630,12 @@ def make_handler(store: ZipAssetStore | DirAssetStore, web_dir: Path, save_dir: 
                 return
             if route == "/game-files.json":
                 self.reply(200, "application/json", store.listing_json)
+                return
+            if route == "/game-files.lean.json" and getattr(store, "lean_json", b""):
+                self.reply(200, "application/json", store.lean_json)
+                return
+            if route == "/packs.json" and packs:
+                self.reply(200, "application/json", json.dumps(sorted(p.name for p in packs.glob("*.pack"))).encode("utf-8"))
                 return
             if route == "/save-files.json":
                 files = []
@@ -630,13 +698,16 @@ def make_handler(store: ZipAssetStore | DirAssetStore, web_dir: Path, save_dir: 
 
         def translate_path(self, path: str) -> str:
             rel = urllib.parse.unquote(path.split("?", 1)[0].split("#", 1)[0]).lstrip("/")
+            if packs and re.fullmatch(r"(boot|street)[.\w]*\.(pack|json)", rel) and (packs / rel).is_file():
+                return str(packs / rel)
             if rel == "boot.pack" and pack:
                 return str(pack)
             # Only expose the web runtime and mapped images from build/, never objects or logs.
-            if rel in {"out/mafia2.js", "out/mafia2.wasm", "out/images.json", "out/split.json"} or (
+            if rel in {"out/mafia2.js", "out/mafia2.wasm", "out/images.json", "out/split.json",
+                       "out/small/mafia2.js", "out/small/mafia2.wasm"} or (
                 rel.startswith("out/mafia2.") and rel.endswith(".wasm")
             ) or (rel.startswith("out/pipe_seed") and rel.endswith(".json")):
-                return str(build_dir / "wasm" / rel.split("/")[1])
+                return str(build_dir / "wasm" / rel[4:])
             if rel.startswith("img/"):
                 # images.json lists the guest images by repository path (build/gog/img/x.dll), or by name (build/img/x).
                 manifest = build_dir / "wasm/images.json"
@@ -692,6 +763,61 @@ def lan_tls_context(tls_dir: Path) -> ssl.SSLContext:
     return ctx
 
 
+def _start_lifecycle_watchdog(
+    server: http.server.ThreadingHTTPServer,
+    parent_pid: int | None,
+    max_secs: float | None,
+) -> None:
+    """Exit cleanly when parent_pid dies (kernel kqueue, zero polling) or after max_secs."""
+    if not parent_pid and not max_secs:
+        return
+
+    def _stop() -> None:
+        try:
+            server.shutdown()
+            server.server_close()
+        except Exception:
+            pass
+        os._exit(0)
+
+    if parent_pid and parent_pid > 1:
+        def _watch_parent() -> None:
+            if hasattr(select, "kqueue"):
+                try:
+                    kq = select.kqueue()
+                    ev = select.kevent(
+                        parent_pid,
+                        filter=select.KQ_FILTER_PROC,
+                        flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                        fflags=select.KQ_NOTE_EXIT,
+                    )
+                    kq.control([ev], 1)
+                    kq.close()
+                    _stop()
+                    return
+                except ProcessLookupError:
+                    _stop()
+                    return
+                except OSError:
+                    pass
+            while True:
+                try:
+                    os.kill(parent_pid, 0)
+                except ProcessLookupError:
+                    _stop()
+                    return
+                except PermissionError:
+                    pass
+                time.sleep(0.5)
+
+        threading.Thread(target=_watch_parent, daemon=True).start()
+
+    if max_secs and max_secs > 0:
+        timer = threading.Timer(max_secs, _stop)
+        timer.daemon = True
+        timer.start()
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=5180)
@@ -713,12 +839,26 @@ def main() -> None:
     parser.add_argument("--cache-mb", type=int, default=192, help="Max RAM cache for deflated zip entries")
     parser.add_argument("--snap-dir", type=Path, help="baked snapshots served at /snap/<name>.rnsnap|.key (PUT stores them)")
     parser.add_argument("--pack", type=Path, help="boot pack served at /boot.pack (tools/boot_pack.py, --dir only)")
+    parser.add_argument("--packs", type=Path, help="folder of tools/boot_pack.py --packs: boot and street packs, listed at /packs.json")
+    parser.add_argument("--lean", type=Path, help="folder of tools/lean/lean.py: the light preset's archives, at /game/lean/")
     parser.add_argument("--record", type=Path, help="append the game requests served, tools/boot_pack.py's input")
     parser.add_argument("--include-3rd", action="store_true", help="Expose 3rd/ entries from zip")
     parser.add_argument(
         "--include-story-dlcs",
         action="store_true",
         help="Include the 3 standalone story DLCs (cnt_betrayal_of_jimmy, cnt_jimmys_vendetta, cnt_joes_adventures)",
+    )
+    parser.add_argument(
+        "--parent-pid",
+        type=int,
+        default=int(os.environ["M2_PARENT_PID"]) if os.environ.get("M2_PARENT_PID") else None,
+        help="Exit automatically when this PID exits (uses kqueue EVFILT_PROC on macOS; env: M2_PARENT_PID)",
+    )
+    parser.add_argument(
+        "--max-secs",
+        type=float,
+        default=None,
+        help="Hard lifetime cap in seconds before auto-exit (prevents immortal detached lab servers)",
     )
     args = parser.parse_args()
     # A browser gives another machine SharedArrayBuffer, WebGPU and OPFS only over HTTPS (localhost is the one exception).
@@ -733,7 +873,9 @@ def main() -> None:
             parser.error(f"no game folder at {m2env.GAME}: pass --dir <game folder> or run tools/setup.sh")
         args.dir = m2env.GAME
     if args.dir is not None:
-        store = DirAssetStore(args.dir, {"_physx": args.physx_dir} if args.physx_dir else None, exclude_prefixes=exclude_dlcs)
+        store = DirAssetStore(args.dir, game_mounts(args.physx_dir), exclude_prefixes=exclude_dlcs)
+        if args.lean:
+            store.add_lean(args.lean)
         src_desc = f"dir={args.dir}"
     else:
         store = ZipAssetStore(args.zip, cache_mb=args.cache_mb, include_3rd=args.include_3rd)
@@ -749,12 +891,13 @@ def main() -> None:
     movies_index = build_movies_index(args.movies_dir, exclude_prefixes=exclude_movies)
     if args.movies_dir is not None:
         src_desc += f" movies={args.movies_dir} ({len(movies_index)} bkm)"
-    handler = make_handler(store, args.web_dir, args.save_dir, args.build.resolve(), pack, args.record, movies_index, args.snap_dir)
+    handler = make_handler(store, args.web_dir, args.save_dir, args.build.resolve(), pack, args.record, movies_index, args.snap_dir, args.packs)
     server = http.server.ThreadingHTTPServer((args.bind, args.port), handler)
     if tls:
         # Handshake on the request's own thread: a client still looking at the certificate warning must not stall accept.
         server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     print(f"Serving Mafia II demo on http{'s' if tls else ''}://{args.bind}:{args.port}/ ({src_desc}, files={len(store.files)})", flush=True)
+    _start_lifecycle_watchdog(server, args.parent_pid, args.max_secs)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

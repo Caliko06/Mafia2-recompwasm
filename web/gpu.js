@@ -9,7 +9,8 @@
 const GPU_ABI = 10, GPU_SLOTS = 3, GPU_STAGES = 16, GPU_STREAMS = 16, GPU_VC_BYTES = 4096, GPU_PC_BYTES = 3584, GPU_UM_BYTES = 256;
 const GPU_TARGET = 1, GPU_CLEAR = 2, GPU_PRESENT = 3, GPU_DRAW = 4, GPU_SHADER = 5, GPU_DECL = 6, GPU_TEXTURE = 7,
   GPU_TEXDATA = 8, GPU_FREE = 9, GPU_GAMMA = 10, GPU_READ = 11, GPU_CUBE = 12, GPU_VOLUME = 13, GPU_BUF = 14,
-  GPU_BUFDATA = 15, GPU_BLIT = 16, GPU_QUERY = 17, GPU_PIPE = 18, GPU_BINDS = 19, GPU_UNPIPE = 20, GPU_UNBINDS = 21, GPU_RESTORE = 22;
+  GPU_BUFDATA = 15, GPU_BLIT = 16, GPU_QUERY = 17, GPU_PIPE = 18, GPU_BINDS = 19, GPU_UNPIPE = 20, GPU_UNBINDS = 21, GPU_RESTORE = 22,
+  GPU_OWN_STORE = 23, GPU_OWN_RESTORE = 24;
 const GPU_NODS = 0xffffffff;
 // GPU_DRAW record words (host/gpu.h X_*).
 const X_PIPE = 0, X_BINDS = 1, X_UV = 2, X_UP = 3, X_UM = 4, X_RT = 5, X_RTL = 6, X_DS = 7, X_SRGB = 8, X_VP = 9, X_SC = 15,
@@ -28,7 +29,7 @@ const T_ID = 0, T_AU = 1, T_AV = 2, T_AW = 3, T_MAG = 4, T_MIN = 5, T_MIP = 6, T
 // GpuBox in u32 words (host/gpu.h): the game writes abi, seq, presents, w_wait; the page writes done, shown, reads,
 // queries, r_wait on their own 128-byte line; then GPU_SLOTS GpuPackets of 10 words.
 const B_ABI = 0, B_SEQ = 1, B_PRESENTS = 2, B_WWAIT = 3, B_DONE = 32, B_SHOWN = 33, B_READS = 34, B_QUERIES = 35,
-  B_RWAIT = 36, B_GEN = 37, B_SLOT = 64, B_SLOTN = 10;
+  B_RWAIT = 36, B_GEN = 37, B_OWN = 38, B_PERIOD = 39, B_SLOT = 64, B_SLOTN = 10;
 // The page's side of the wait/notify protocol (host/gpu.c page_wait / gpu_submit). tools/gpu/mailbox_test.mjs drives
 // these against the real publisher. Notify only when a game thread is parked (w_wait).
 const GPU_SPIN = 64;
@@ -45,10 +46,30 @@ function ringWait(h, box, seq, ms) {
   Atomics.store(h, box + B_RWAIT, 0);
   return w;
 }
-async function ringWaitAsync(h, box, seq) {
+// A single pending Promise.race loser retains a reaction per frame until device loss.
+// Detach each completed wait immediately. Only outstanding operations need cancellation.
+function gpuWaitGroup() {
+  const pending = new Set();
+  let closed = false;
+  function wait(op) {
+    return new Promise((resolve, reject) => {
+      if (closed) resolve(false);
+      else pending.add(resolve);
+      op.then(value => { pending.delete(resolve); resolve(value); },
+              error => { pending.delete(resolve); reject(error); });
+    });
+  }
+  function cancel() {
+    closed = true;
+    for (const resolve of pending) resolve(false);
+    pending.clear();
+  }
+  return { wait, cancel };
+}
+async function ringWaitAsync(h, box, seq, cancel) {
   Atomics.store(h, box + B_RWAIT, 1);
   const r = Atomics.waitAsync(h, box + B_SEQ, seq);
-  if (r.async) await r.value;
+  if (r.async) await (cancel ? cancel.wait(r.value) : r.value);
   Atomics.store(h, box + B_RWAIT, 0);
   return r.async;
 }
@@ -58,7 +79,7 @@ const GF = [
   ['rgba16float', 8], ['rg16float', 4], ['r16float', 2], ['rgba32float', 16], ['rg32float', 8], ['r32float', 4],
   ['rgb10a2unorm', 4], ['rg32float', 8], ['depth24plus-stencil8', 4], [null, 0], ['rgba8snorm', 4]];
 const GF_DEPTH = 12, GF_NONE = 13;
-const SRGB_CORE = { 'bgra8unorm': 'bgra8unorm-srgb', 'rgba8unorm': 'rgba8unorm-srgb', 'bc1-rgba-unorm': 'bc1-rgba-unorm-srgb', 'bc2-rgba-unorm': 'bc2-rgba-unorm-srgb', 'bc3-rgba-unorm': 'bc3-rgba-unorm-srgb' };
+const SRGB_CORE = { 'bgra8unorm': 'bgra8unorm-srgb', 'rgba8unorm': 'rgba8unorm-srgb', 'bc1-rgba-unorm': 'bc1-rgba-unorm-srgb', 'bc2-rgba-unorm': 'bc2-rgba-unorm-srgb', 'bc3-rgba-unorm': 'bc3-rgba-unorm-srgb', 'astc-4x4-unorm': 'astc-4x4-unorm-srgb', 'etc2-rgba8unorm': 'etc2-rgba8unorm-srgb' };
 const FLOAT32 = new Set(['rgba32float', 'rg32float', 'r32float']);
 
 const CMP = [null, 'never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always'];
@@ -421,6 +442,58 @@ function semEvalUniformDiscard(ud, h, f32, uniBase, upOff, useDt) {
     val = f32[uw + (upOff >>> 2) + (ud.reg << 2) + ud.comp];
   }
   return ud.op === 'gt' ? (val > ud.thresh) : (val < ud.thresh);
+}
+
+// Compact non-relative VS/PS uniform arrays (uc.c[] / up.pc[]) in non-bundle mode to only the registers each shader
+// actually reads, in sorted index order. Runs in lockstep with host/d3d9.c sm3_parse_cmap() before compatSrgb/PCF4.
+function compactUniforms(code, isPs) {
+  const prefix = isPs ? 'up.pc[' : 'uc.c[';
+  const re = isPs ? /\bup\.pc\[([^\]]+)\]/g : /\buc\.c\[([^\]]+)\]/g;
+  const used = new Uint8Array(256);
+  let rel = false, m;
+  while ((m = re.exec(code))) {
+    if (!/^\d+$/.test(m[1])) { rel = true; break; }
+    const v = +m[1];
+    if (v >= 256) { rel = true; break; }
+    used[v] = 1;
+  }
+  if (rel) return code;
+  const map = new Int16Array(256).fill(-1);
+  let count = 0;
+  for (let i = 0; i < 256; i++) if (used[i]) map[i] = count++;
+  if (count === 0) return code;
+  code = isPs
+    ? code.replace(/struct UP \{ pc: array<vec4f, \d+> \};/, `struct UP { pc: array<vec4f, ${count}> };`)
+    : code.replace(/struct UC \{ c: array<vec4f, \d+> \};/, `struct UC { c: array<vec4f, ${count}> };`);
+  return code.replace(re, (_, idx) => `${prefix}${map[+idx]}]`);
+}
+
+// opts.toyotaShadows (low-end GPUs): the game's shadow filter takes 8-28 manual compare taps per pixel on top of the
+// sampler's own comparison. Keep the first 4 per (texture, sampler) pair and give every later one on that pair their mean,
+// so the shader's weighted sum stays in range and no shadow map loses its lookup. The seed's taps are straight-line code;
+// a kept tap under a branch would make that mean wrong.
+function collapseShadowPcf4(code) {
+  const re = /\btextureSampleCompare(?:Level)?\(\s*(\w+)\s*,\s*(\w+)\s*,/g;
+  const pairs = new Map();
+  let out = '', last = 0, m;
+  while ((m = re.exec(code))) {
+    let d = 0, i = m.index;
+    for (; i < code.length; i++) { if (code[i] === '(') d++; else if (code[i] === ')' && --d === 0) break; }
+    const key = m[1] + '_' + m[2];
+    let t = pairs.get(key);
+    if (!t) pairs.set(key, t = { n: 0, id: pairs.size });
+    const call = code.slice(m.index, i + 1);
+    out += code.slice(last, m.index) + (t.n++ < 4 ? `_pcfk${t.id}(${call})` : `(_pcfs${t.id} * 0.25)`);
+    re.lastIndex = last = i + 1;
+  }
+  const cut = [...pairs.values()].filter(t => t.n > 4);
+  if (!cut.length) return code;
+  out += code.slice(last);
+  for (const t of pairs.values()) {
+    if (t.n <= 4) out = out.replaceAll(`_pcfk${t.id}(`, '(');
+    else out += `\nvar<private> _pcfs${t.id}: f32;\nfn _pcfk${t.id}(v: f32) -> f32 { _pcfs${t.id} += v; return v; }\n`;
+  }
+  return out;
 }
 
 // Compatibility mode: WGSL for D3DSAMP_SRGBTEXTURE / D3DRS_SRGBWRITEENABLE without sRGB views. Every colour sample of sampler N
@@ -866,31 +939,316 @@ const inflateB64 = async b64 => new Uint8Array(await new Response(new Blob([Uint
 // screen) and drains the packets made for the old one, and the host sends every live object again (GPU_RESTORE, host/d3d9.c
 // device_restore). The retry is for Chrome's own block: after a second GPU reset requestAdapter() answers null at once for
 // up to about 2 minutes (gone with --disable-domain-blocking-for-3d-apis), and the game stays paused meanwhile.
-async function startGpu(M, canvas, report, onFirst, opts = {}) {
-  let cur = null, size = null;
-  const settle = state => { try { opts.onSettle?.({ state, pending: 0, lost: true }); } catch {} };
-  const open = (first, o) => { let me; return openGpu(M, canvas, report, first, { ...opts, ...o, onLost: () => { if (me === cur) replace(); } }).then(g => me = g); };
-  async function replace() {
-    const old = cur, t0 = performance.now();
-    settle('loading');
-    await old.ended;                       // the host wakes one waiter per packet (gpu.c gpu_submit): never two pumps parked on seq
-    old.stop();
-    for (let why = ''; ;) {
-      try {
-        await gpuAdapter();
-        if (opts.newCanvas) canvas = await opts.newCanvas();
-        const g = await open(() => { settle('ready'); report(`webgpu: first frame on the new device after ${(performance.now() - t0).toFixed(0)} ms`); }, { restore: true });
-        if (size) g.setCanvasSize(...size);
-        cur = g;
-        if (g.lost()) replace();
+// Ephemeral OPFS cold backing store for single-owner D3DPOOL_MANAGED textures and buffers (survives device.lost).
+// Uses FileSystemSyncAccessHandle in the GPU worker (zero JS-heap retention, no fsync stalls; OS page cache absorbs writes).
+async function openOwnStore(report) {
+  if (typeof WorkerGlobalScope === 'undefined' || !(self instanceof WorkerGlobalScope)) return null;
+  if (typeof navigator === 'undefined' || !navigator.storage?.getDirectory) return null;
+  let ah = null, kept = [], logRoom = null;
+  try {
+    const dir = await navigator.storage.getDirectory();
+    const fh = await dir.getFileHandle(rnOwnName('mafia2-own-backing.bin'), { create: true });
+    if (typeof fh.createSyncAccessHandle !== 'function') return null;
+    kept = await ownKept(dir);
+    if (!kept.length) logRoom = await epochRoom(dir);
+    // With commits to go back to, the tab that just died may hold the file for a moment more.
+    for (const t = performance.now(); !ah;) try { ah = await fh.createSyncAccessHandle(); }
+      catch (e) { if (!kept.length || performance.now() - t > 5000) throw e; await new Promise(f => setTimeout(f, 50)); }
+  } catch (e) {
+    report?.('gpu.js: OPFS ownStore unavailable: ' + (e?.message || e));
+    return null;
+  }
+  const texMap = new Map();             // id -> Map<subKey, { off, cap, len, w, h, bpr }>
+  const bufMap = new Map();             // id -> { off, cap, len }
+  const freeList = new Map();           // cap -> [off, ...]
+  let eof = 0, liveBytes = 0, reads = 0, restores = 0, writeErrs = 0, failed = false;
+  let scratch = new Uint8Array(65536);  // non-SAB view for SyncAccessHandle.read/write
+  const ensureScratch = n => {
+    if (n > scratch.byteLength) scratch = new Uint8Array(Math.max(n, Math.min(scratch.byteLength * 2, 16 << 20)));
+    return scratch.subarray(0, n);
+  };
+  const bucket = n => {
+    if (n <= 4096) return 4096;
+    if (n <= (1 << 20)) return 1 << (32 - Math.clz32(n - 1));
+    return (n + 65535) & ~65535;
+  };
+  const allocSlot = len => {
+    const cap = bucket(len), fl = freeList.get(cap);
+    if (fl && fl.length) return { off: fl.pop(), cap };
+    const off = eof; eof += cap;
+    return { off, cap };
+  };
+  const reuse = (off, cap) => { let fl = freeList.get(cap); if (!fl) freeList.set(cap, fl = []); fl.push(off); };
+  // Commits of the epoch log refer to slots of this file: a pinned slot is never written again, and is free once nothing names it.
+  const marks = new Map();              // mark -> its index, words {id, layer << 8 | level (~0: a buffer), off / 4096, len, w, h, bpr}
+  const pins = new Map(), dead = new Set();   // off -> how many marks name it | pinned, and gone from the live index
+  const freeSlot = e => {
+    liveBytes -= e.len;
+    if (pins.has(e.off)) dead.add(e.off); else { dropLate(e.off); reuse(e.off, e.cap); }
+  };
+  const pin = (mark, map) => { marks.set(mark, map); for (let i = 0; i < map.length; i += 7) { const off = map[i + 2] * 4096; pins.set(off, (pins.get(off) || 0) + 1); } };
+  const early = new Set();             // given back before its command came by
+  const unpin = mark => {
+    const map = marks.get(mark); if (!map) { early.add(mark); return; }
+    marks.delete(mark);
+    for (let i = 0; i < map.length; i += 7) {
+      const off = map[i + 2] * 4096, n = pins.get(off) - 1;
+      if (n) pins.set(off, n); else { pins.delete(off); if (dead.delete(off)) reuse(off, bucket(map[i + 3])); }
+    }
+  };
+  // Another file of this page may ask for more room than there is (web/epoch_worker.js claims its own): a write of that moment is refused too,
+  // and one refusal turned the store off for good. So it is tried again before that counts.
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  const put = (buf, o) => { for (let k = 0; ; k++) try { return ah.write(buf, o); } catch (e) { if (e.name !== 'QuotaExceededError' || k === 3) throw e; Atomics.wait(nap, 0, 0, 60); } };
+  // Written behind the picture: this thread also draws, and a texture written where its command stood cost up to 200 ms of one frame on a
+  // slow computer. The bytes wait in memory and go out in pieces while the game has nothing to draw (drain, from pump). A slot that is read
+  // or named by a commit is written first. Bytes the disk refuses stay here and go on answering reads.
+  const late = new Map();              // off -> {v, done}, oldest first
+  let lateBytes = 0;
+  const LATE_MAX = 48 << 20, PIECE = 128 << 10;
+  const writeLate = (off, q, max) => {
+    const n = Math.min(max, q.v.byteLength - q.done);
+    try { if (put(q.v.subarray(q.done, q.done + n), { at: off + q.done }) !== n) throw 0; }
+    catch {
+      writeErrs++;
+      if (!failed) { failed = true; store.onFail?.(); }      // a full disk: the host stops dropping copies and takes back what it dropped (own_sweep)
+      return false;
+    }
+    if ((q.done += n) === q.v.byteLength) { late.delete(off); lateBytes -= q.v.byteLength; }
+    return true;
+  };
+  const flushLate = () => { for (const [off, q] of late) { if (failed) return; writeLate(off, q, Infinity); } };
+  const dropLate = off => { const q = late.get(off); if (q) { late.delete(off); lateBytes -= q.v.byteLength; } };
+  const writeBytes = (off, u8, srcOff, len) => {
+    dropLate(off);
+    late.set(off, { v: u8.slice(srcOff, srcOff + len), done: 0 }); lateBytes += len;
+    for (const [o, q] of late) { if (lateBytes <= LATE_MAX || failed) break; writeLate(o, q, Infinity); }
+    return true;
+  };
+  // A write that did not happen leaves no entry: an older one would answer a later read with bytes the game replaced.
+  const forget = (map, key) => { const e = map?.get(key); if (e) { freeSlot(e); map.delete(key); } return false; };
+  const slotOf = (off, len) => { for (const [o, q] of late) if (off >= o && off + len <= o + q.v.byteLength) return q.v.subarray(off - o, off - o + len); return null; };
+  const readBytes = (off, len) => {
+    const q = late.size ? slotOf(off, len) : null;
+    if (q) return q;
+    const v = ensureScratch(len);
+    try { return ah.read(v, { at: off }) === len ? v : null; }
+    catch { return null; }
+  };
+  const store = {
+    onFail: null,
+    get failed() { return failed; },
+    // One piece of what waits, in a turn with nothing to draw. False: nothing waits.
+    drain() { if (failed || !late.size) return false; const [off, q] = late.entries().next().value; return writeLate(off, q, PIECE); },
+    putTex(id, level, layer, w, h, bpr, u8, srcOff, len) {
+      let m = texMap.get(id);
+      if (failed || !len) return forget(m, (layer << 8) | level);
+      if (!m) texMap.set(id, m = new Map());
+      const sk = (layer << 8) | level, prev = m.get(sk), cap = bucket(len);
+      let off;
+      if (prev && prev.cap === cap && !pins.has(prev.off)) { liveBytes += len - prev.len; off = prev.off; }
+      else { if (prev) freeSlot(prev); const s = allocSlot(len); off = s.off; liveBytes += len; }
+      m.set(sk, { off, cap, len, w, h, bpr });
+      if (!writeBytes(off, u8, srcOff, len)) return forget(m, sk);
+      return true;
+    },
+    putBuf(id, len, u8, srcOff) {
+      if (failed || !len) return forget(bufMap, id);
+      const prev = bufMap.get(id), cap = bucket(len);
+      let off;
+      if (prev && prev.cap === cap && !pins.has(prev.off)) { liveBytes += len - prev.len; off = prev.off; }
+      else { if (prev) freeSlot(prev); const s = allocSlot(len); off = s.off; liveBytes += len; }
+      bufMap.set(id, { off, cap, len });
+      if (!writeBytes(off, u8, srcOff, len)) return forget(bufMap, id);
+      return true;
+    },
+    readTex(id, level, layer, th, pitch, dstU8, dstOff) {
+      const m = texMap.get(id), e = m?.get((layer << 8) | level);
+      if (!e) return false;
+      const src = readBytes(e.off, e.len);
+      if (!src) return false;
+      reads++;
+      if (e.bpr === pitch) dstU8.set(src, dstOff);
+      else {
+        const rows = Math.floor(e.len / e.bpr);
+        for (let r = 0; r < rows; r++) dstU8.set(src.subarray(r * e.bpr, r * e.bpr + e.bpr), dstOff + r * pitch);
+      }
+      return true;
+    },
+    readBuf(id, byteOff, len, dstU8, dstOff) {
+      const e = bufMap.get(id);
+      if (!e || byteOff >= e.len) return false;
+      const n = Math.min(len, e.len - byteOff);
+      const src = readBytes(e.off + byteOff, n);
+      if (!src) return false;
+      reads++;
+      dstU8.set(src, dstOff);
+      if (n < len) dstU8.fill(0, dstOff + n, dstOff + len);
+      return true;
+    },
+    restoreTex(id, level, layer, cb) {
+      const e = texMap.get(id)?.get((layer << 8) | level);
+      if (!e) return false;
+      const src = readBytes(e.off, e.len);
+      if (!src) return false;
+      restores++;
+      cb(src, e.w, e.h, e.bpr, e.len);
+      return true;
+    },
+    restoreBuf(id, cb) {
+      const e = bufMap.get(id);
+      if (!e) return false;
+      const src = readBytes(e.off, e.len);
+      if (!src) return false;
+      restores++;
+      cb(src, e.len);
+      return true;
+    },
+    freeId(id) {
+      const m = texMap.get(id);
+      if (m) { for (const e of m.values()) freeSlot(e); texMap.delete(id); }
+      const b = bufMap.get(id);
+      if (b) { freeSlot(b); bufMap.delete(id); }
+    },
+    clear() {
+      if (!marks.size) {
+        late.clear(); lateBytes = 0;
+        texMap.clear(); bufMap.clear(); freeList.clear();
+        eof = 0; liveBytes = 0;
+        try { ah.truncate(0); } catch {}
         return;
-      } catch (e) { why = e?.message || String(e); }
-      if (performance.now() - t0 > 150000) { report('STOP graphics device lost and not replaced: ' + why); return; }
-      await new Promise(f => setTimeout(f, 250));
+      }
+      for (const m of texMap.values()) for (const e of m.values()) freeSlot(e);
+      for (const e of bufMap.values()) freeSlot(e);
+      texMap.clear(); bufMap.clear();
+    },
+    // The index as of now, for a commit of the epoch log; it answers to web/epoch_worker.js, which writes it into the commit.
+    mark(id) {
+      if (early.delete(id)) return;
+      flushLate();                       // the commit must find every byte it names in the file
+      const w = [];
+      for (const [k, m] of texMap) for (const [sk, e] of m) w.push(k, sk, e.off / 4096, e.len, e.w, e.h, e.bpr);
+      for (const [k, e] of bufMap) w.push(k, 0xffffffff, e.off / 4096, e.len, 0, 0, 0);
+      const map = Uint32Array.from(w);
+      if (failed || marks.has(id)) { bc?.postMessage({ own: 'map', mark: id, map: null }); return; }
+      pin(id, map);
+      bc?.postMessage({ own: 'map', mark: id, map });
+    },
+    // A process restored from that commit: its index is the live one again.
+    adopt(id) {
+      const map = marks.get(id); if (!map) return false;
+      store.clear();
+      for (let i = 0; i < map.length; i += 7) {
+        const [k, sk, page, len, w, h, bpr] = map.subarray(i, i + 7), e = { off: page * 4096, cap: bucket(len), len };
+        dead.delete(e.off); liveBytes += len;
+        if (sk === 0xffffffff) bufMap.set(k, e);
+        else { let m = texMap.get(k); if (!m) texMap.set(k, m = new Map()); m.set(sk, { ...e, w, h, bpr }); }
+      }
+      return true;
+    },
+    stats() {
+      let texLevels = 0; for (const m of texMap.values()) texLevels += m.size;
+      return { texLevels, bufs: bufMap.size, liveMB: +(liveBytes / 1048576).toFixed(1), fileMB: +(eof / 1048576).toFixed(1), reads, restores, writeErrs, late: late.size, marks: marks.size, pinned: pins.size, dead: dead.size };
+    },
+  };
+  // What the kept commits name stays; the rest of the file is free room.
+  for (const c of kept) { pin(c.mark, c.map); for (let i = 0; i < c.map.length; i += 7) dead.add(c.map[i + 2] * 4096); }
+  const slots = new Map(); for (const c of kept) for (let i = 0; i < c.map.length; i += 7) slots.set(c.map[i + 2] * 4096, bucket(c.map[i + 3]));
+  for (const [off, cap] of [...slots].sort((a, b) => a[0] - b[0])) {
+    while (eof < off) { const g = off - eof, piece = g >= 1 << 20 ? 1 << 20 : 1 << (31 - Math.clz32(g)); reuse(eof, piece); eof += piece; }
+    eof = off + cap;
+  }
+  try { ah.truncate(eof); } catch {}
+  const bc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(rnOwnName('rn-epoch')) : null;
+  if (bc) bc.onmessage = ({ data: d }) => {
+    if (d.own === 'room?') bc.postMessage({ own: 'room', ok: logRoom });
+    else if (d.own === 'free') unpin(d.mark);
+    else if (d.own === 'only') for (const m of [...marks.keys()]) if (!d.marks.includes(m)) unpin(m);
+  };
+  return store;
+}
+// Is there room for the epoch log beside this store? Asked before the store writes anything: a private window refuses the log's claim, and a
+// refusal in the middle of play made it refuse the store's own next write too, in one start of three. null: not known, the log finds out.
+async function epochRoom(dir) {
+  let h = null, d;
+  try {
+    d = await dir.getDirectoryHandle(rnOwnName('snap'), { create: true });
+    h = await (await d.getFileHandle('epoch.pages', { create: true })).createSyncAccessHandle();
+    h.truncate(EPOCH_ROOM + EPOCH_SPARE); h.truncate(EPOCH_ROOM); return true;
+  } catch (e) {
+    if (!h || e.name !== 'QuotaExceededError') return null;
+    try { h.truncate(0); } catch {}
+    return false;
+  } finally { try { h?.close(); } catch {} }
+}
+// The store's index in each commit of the epoch log on disk (web/epoch_read.js): [{mark, map}].
+async function ownKept(dir) {
+  if (typeof readCommit !== 'function') return [];
+  let f; try { f = await (await (await dir.getDirectoryHandle(rnOwnName('snap'))).getFileHandle('epoch.meta')).getFile(); } catch { return []; }
+  const out = [];
+  for (let at = 0; at < 4 && at * META < f.size; at++) {
+    const w = new Uint32Array(await f.slice(at * META, at * META + W * 4).arrayBuffer()); if (w.length < W || w[0] !== MAGIC || w[14] > META) continue;
+    const b = new Uint8Array(await f.slice(at * META, at * META + w[14]).arrayBuffer());
+    const c = readCommit({ read: (d, { at: o }) => { const s = b.subarray(o, o + d.byteLength); new Uint8Array(d.buffer, d.byteOffset, d.byteLength).set(s); return s.length; } }, 0);
+    if (c?.mark) out.push({ mark: c.mark, map: c.own });
+  }
+  return out;
+}
+async function startGpu(M, canvas, report, onFirst, opts = {}) {
+  let cur = null, size = null, scene = '', replacing = false, stopped = false, firstDone = false;
+  const ownStore = opts.ownStore !== undefined ? opts.ownStore : await openOwnStore(report);
+  const ownTexBc = new Map();
+  const fireFirst = () => { if (!firstDone) { firstDone = true; onFirst?.(); } };
+  const settle = state => { try { opts.onSettle?.({ state, pending: 0, lost: true }); } catch {} };
+  const open = (first, o) => {
+    let me;
+    return openGpu(M, canvas, report, first, {
+      ...opts, ownStore, ownTexBc, ...o,
+      onLost: () => { if (!stopped && me && me === cur) replace(); },
+    }).then(g => (me = g));
+  };
+  async function replace() {
+    if (replacing || stopped) return;
+    replacing = true;
+    try {
+      while (!stopped && cur && cur.lost()) {
+        const old = cur, t0 = performance.now();
+        settle('loading');
+        await old.ended;                       // the host wakes one waiter per packet (gpu.c gpu_submit): never two pumps parked on seq
+        old.stop();
+        if (stopped) return;
+        let replaced = false;
+        for (let why = ''; !stopped;) {
+          try {
+            await gpuAdapter(opts.compat);
+            if (stopped) return;
+            if (opts.newCanvas) canvas = await opts.newCanvas();
+            if (stopped) return;
+            const g = await open(() => { fireFirst(); settle('ready'); report(`webgpu: first frame on the new device after ${(performance.now() - t0).toFixed(0)} ms`); }, { restore: true });
+            if (stopped) { g.stop(); return; }
+            if (size) g.setCanvasSize(...size);
+            if (scene) g.setScene(scene);
+            cur = g;
+            replaced = true;
+            break;
+          } catch (e) { why = e?.message || String(e); }
+          if (performance.now() - t0 > 150000) { stopped = true; report('STOP graphics device lost and not replaced: ' + why); return; }
+          await new Promise(f => setTimeout(f, opts.retryMs ?? 250));
+        }
+        if (!replaced) return;
+      }
+    } finally {
+      replacing = false;
+      if (!stopped && cur && cur.lost()) replace();
     }
   }
-  cur = await open(onFirst);
-  return new Proxy({ setCanvasSize(w, h) { size = [w, h]; cur.setCanvasSize(w, h); } }, { get: (t, k) => t[k] || (k === 'then' ? undefined : cur[k]) });
+  cur = await open(fireFirst);
+  if (cur.lost()) replace();
+  return new Proxy({
+    setCanvasSize(w, h) { size = [w, h]; cur.setCanvasSize(w, h); },
+    setScene(name) { scene = name; return cur.setScene(name); },
+    stop() { stopped = true; cur?.stop(); },
+  }, { get: (t, k) => t[k] || (k === 'then' ? undefined : cur[k]) });
 }
 
 // WebKit's GPU process (Playwright WebKit 2388, Safari engine) keeps the whole WGSL AST of every shader module it ever built, ~150-215 KB
@@ -949,20 +1307,244 @@ function installAcct(device) {
   device.__acct = A;
   return A;
 }
+// >>> astc encoder (tools/phone/astc_test.mjs cuts this block out and runs it alone)
+// BC1 -> ASTC 4x4 LDR, block for block, for adapters with ASTC and no BC (iPhone, most Android): 16 B per block instead of the 64 B
+// of RGBA8. Khronos Data Format 1.3, chapter 23. Endpoints are decodeBc's (565 floored to 8 bits), so the reference is decodeBc.
+//   4 colours (c0 > c1): RGB direct, 2-bit weights 0,21,43,64 for 0,1/3,2/3,1: at most 2/255 off.
+//   3 colours, no index 3: RGB direct, trit weights 0,32,64: exact, the midpoint at most 1/255 off.
+//   index 3 = transparent black, alpha always exactly 0 or 255:
+//     one opaque colour: RGBA direct (0,0,0,0) -> (colour,255), 2-bit weights 0 and 64: exact.
+//     more, and the opaque/transparent mask is one of ASTC's two-partition patterns: RGB direct + luminance-alpha 0, 7-bit endpoints:
+//       at most 1/255 off. (1-bit weights would leave 8-bit endpoints, but 16 weight bits are under the legal minimum of 24: 23.24.)
+//     any other mask: dual plane, alpha on its own weights. Transparent texels then hold the block's darker colour, not black: 3.5% of
+//       the punch-through blocks of the game's textures, 1.1/255 of mean colour difference over their transparent texels.
+const ASTC = (() => {
+  const rev8 = v => { let r = 0; for (let i = 0; i < 8; i++) if (v >> i & 1) r |= 128 >> i; return r; };
+  const T2 = new Uint8Array(243);   // 5 trits (t0 + 3 t1 + ...) -> the packed trit byte: the decoder of 23.12, inverted
+  for (let T = 255; T >= 0; T--) {
+    let C, t0, t1, t2, t3, t4;
+    if ((T >> 2 & 7) === 7) { C = (T >> 5) << 2 | T & 3; t4 = t3 = 2; }
+    else { C = T & 31; if ((T >> 5 & 3) === 3) { t4 = 2; t3 = T >> 7; } else { t4 = T >> 7; t3 = T >> 5 & 3; } }
+    if ((C & 3) === 3) { t2 = 2; t1 = C >> 4 & 1; t0 = (C >> 3 & 1) << 1 | (C >> 2 & 1) & ~(C >> 3); }
+    else if ((C >> 2 & 3) === 3) { t2 = t1 = 2; t0 = C & 3; }
+    else { t2 = C >> 4 & 1; t1 = C >> 2 & 3; t0 = (C >> 1 & 1) << 1 | (C & 1) & ~(C >> 1); }
+    T2[t0 + 3 * t1 + 9 * t2 + 27 * t3 + 81 * t4] = T;
+  }
+  // Weights fill the block from bit 127 down, so the tables hold them bit-reversed. [0] straight, [1] endpoints swapped.
+  // W3 holds 5 texels per entry, D3 the same 5 texels with an alpha weight (0 for index 3, else 2) after each colour weight.
+  const W4 = [new Uint8Array(256), new Uint8Array(256)], W3 = [new Uint8Array(1024), new Uint8Array(1024)], D3 = [new Uint16Array(1024), new Uint16Array(1024)];
+  const REV = Uint8Array.from({ length: 256 }, (_, v) => rev8(v)), EVEN = new Uint8Array(256), SPREAD = new Uint16Array(256);
+  for (let v = 0; v < 256; v++) for (let i = 0; i < 8; i++) if (v >> i & 1) { SPREAD[v] |= 1 << 2 * i; if (!(i & 1)) EVEN[v] |= 1 << (i >> 1); }
+  for (let f = 0; f < 2; f++) {
+    for (let v = 0; v < 256; v++) { let o = 0; for (let i = 0; i < 4; i++) { let w = [0, 3, 1, 2][v >> 2 * i & 3]; if (f) w = 3 - w; o |= w << 2 * i; } W4[f][v] = rev8(o); }
+    for (let v = 0; v < 1024; v++) {
+      const w = []; let o = 0;
+      for (let i = 0; i < 5; i++) { const k = v >> 2 * i & 3, c = [0, 2, 1, 0][k]; w.push(k === 3 ? 0 : f ? 2 - c : c, k === 3 ? 0 : 2); }
+      const five = (a, st) => rev8(T2[w[a] + 3 * w[a + st] + 9 * w[a + 2 * st] + 27 * w[a + 3 * st] + 81 * w[a + 4 * st]]);
+      W3[f][v] = five(0, 2); D3[f][v] = five(0, 1) << 8 | five(5, 1);
+    }
+  }
+  // Mask of the texels in partition 1 -> pattern index + 1 (two partitions, 4x4: a "small block"), 23.21. Built at first use.
+  let seeds = null;
+  const patterns = () => {
+    seeds = new Uint16Array(65536);
+    for (let idx = 0; idx < 1024; idx++) {
+      const seed = idx + 1024;
+      let p = seed; p ^= p >>> 15; p = p - (p << 17) >>> 0; p = p + (p << 7) >>> 0; p = p + (p << 4) >>> 0; p = (p ^ p >>> 5) >>> 0; p = p + (p << 16) >>> 0;
+      p = (p ^ p >>> 7) >>> 0; p = (p ^ p >>> 3) >>> 0; p = (p ^ p << 6) >>> 0; p = (p ^ p >>> 17) >>> 0;
+      const sq = s => (p >>> s & 15) ** 2, sa = seed & 2 ? 4 : 5, sh1 = seed & 1 ? sa : 5, sh2 = seed & 1 ? 5 : sa;
+      const s1 = sq(0) >> sh1, s2 = sq(4) >> sh2, s3 = sq(8) >> sh1, s4 = sq(12) >> sh2;
+      let m = 0;
+      for (let i = 0; i < 16; i++) {
+        const x = (i & 3) * 2, y = (i >> 2) * 2;
+        if ((s1 * x + s2 * y + (p >>> 14) & 63) < (s3 * x + s4 * y + (p >>> 10) & 63)) m |= 1 << i;
+      }
+      seeds[m] ||= idx + 1;
+    }
+  };
+  const B = new Uint32Array(4), E = new Uint8Array(6), P = new Uint8Array(9);
+  const put = (at, v, n) => { const w = at >> 5, s = at & 31; B[w] |= v << s; if (s + n > 32) B[w + 1] |= v >>> 32 - s; };
+  const even = v => EVEN[v & 255] | EVEN[v >>> 8 & 255] << 4 | EVEN[v >>> 16 & 255] << 8 | EVEN[v >>> 24] << 12;   // bits 0,2,4... -> a texel mask
+  const rev16 = v => REV[v & 255] << 8 | REV[v >> 8];
+  const stat = { blocks: 0, one: 0, part: 0, dual: 0 };
+  // A block that uses index 3. P = r,g,b of indices 0,1,2 (2 = the midpoint); the result is in B.
+  function punch(c0, c1, bits) {
+    const l = even(bits), h = even(bits >>> 1), clear = l & h, i1 = l & ~h, i2 = h & ~l, u0 = (l | h) !== 0xffff, u1 = i1 !== 0, u2 = i2 !== 0;
+    const n = u0 + u1 + u2;
+    B[0] = B[1] = B[2] = B[3] = 0;
+    P[0] = (c0 >> 11) * 255 / 31; P[1] = (c0 >> 5 & 63) * 255 / 63; P[2] = (c0 & 31) * 255 / 31;
+    P[3] = (c1 >> 11) * 255 / 31; P[4] = (c1 >> 5 & 63) * 255 / 63; P[5] = (c1 & 31) * 255 / 31;
+    P[6] = P[0] + P[3] >> 1; P[7] = P[1] + P[4] >> 1; P[8] = P[2] + P[5] >> 1;
+    if (n < 2 || c0 === c1) {
+      stat.one++;
+      B[0] = 0x042 | 12 << 13;
+      if (!n) return;
+      const a = u0 || c0 === c1 ? 0 : u1 ? 3 : 6;
+      put(25, P[a], 8); put(41, P[a + 1], 8); put(57, P[a + 2], 8); put(73, 255, 8);
+      const op = ~clear & 0xffff; B[3] = rev16(SPREAD[op & 255] * 3) << 16 | rev16(SPREAD[op >> 8] * 3);
+      return;
+    }
+    if (!seeds) patterns();
+    let seed = seeds[clear], tp = 1;
+    if (!seed) { seed = seeds[~clear & 0xffff]; tp = 0; }
+    // e0, e1: darker first (RGB direct swaps and blue-contracts when the second sum is the smaller). Without a pattern a block of two
+    // colours has 1-bit weights and 8-bit endpoints, exact; the other shapes have trit weights and 7-bit endpoints.
+    const q = seed || n === 3 ? 7 : 8;
+    let lo = 0, hi = 3;
+    if (q === 8) { lo = u0 ? 0 : 3; hi = u2 ? 6 : 3; }
+    if (P[hi] + P[hi + 1] + P[hi + 2] < P[lo] + P[lo + 1] + P[lo + 2]) { const t = lo; lo = hi; hi = t; }
+    let f = lo === 3 ? 1 : 0;
+    for (let k = 0; k < 3; k++) { E[2 * k] = P[lo + k]; E[2 * k + 1] = P[hi + k]; }
+    if (q === 7) {   // to the nearest bit-replicated 7-bit level; rounding may turn the order of two close sums around
+      let s0 = 0, s1 = 0;
+      for (let k = 0; k < 6; k++) { let b = E[k] >> 1; const v = E[k]; if ((b << 1 | b >> 6) < v && b < 127 && (b + 1 << 1 | b + 1 >> 6) <= v) b++; E[k] = b; if (k & 1) s1 += b << 1 | b >> 6; else s0 += b << 1 | b >> 6; }
+      if (s1 < s0) { f ^= 1; for (let k = 0; k < 6; k += 2) { const t = E[k]; E[k] = E[k + 1]; E[k + 1] = t; } }
+    }
+    if (seed) {
+      stat.part++;
+      B[0] = 0x051 | 1 << 11 | seed - 1 << 13;
+      put(23, 2 | (tp ? 1 : 2) << 2, 4);   // classes: RGB direct (8) for the opaque partition, luminance-alpha direct (4) for the clear one
+      const at = 29 + (tp ? 0 : 28), t = W3[f];
+      for (let k = 0; k < 6; k++) put(at + k * 7, E[k], 7);
+      B[3] |= t[bits & 1023] << 24 | t[bits >>> 10 & 1023] << 16 | t[bits >>> 20 & 1023] << 8 | t[bits >>> 30] & 0xc0;
+      return;
+    }
+    stat.dual++;
+    B[0] = 0x400 | (q === 7 ? 0x051 : 0x041) | 12 << 13;
+    for (let k = 0; k < 6; k++) put(17 + k * q, E[k], q);
+    put(17 + 7 * q, (1 << q) - 1, q);
+    if (q === 7) {
+      const t = D3[f], last = t[bits >>> 30];
+      B[3] = t[bits & 1023] << 16 | t[bits >>> 10 & 1023];
+      B[2] |= t[bits >>> 20 & 1023] << 16 | last & 0xf000 | 3 << 10;
+    } else {
+      const top = hi === 6 ? i2 : hi === 3 ? i1 : ~(l | h) & 0xffff;   // the texels of e1
+      const op = ~clear & 0xffff, a = SPREAD[top & 255] | SPREAD[op & 255] << 1, b = SPREAD[top >> 8] | SPREAD[op >> 8] << 1;
+      B[3] = rev16(a) << 16 | rev16(b);
+      put(94, 3, 2);   // the second plane drives alpha
+    }
+  }
+  let scratch = new Uint32Array(1 << 16);
+  // Same arguments as decodeBc; returns tightly packed rows of ceil(w / 4) blocks. One grow-only scratch: writeTexture copies out of it.
+  function fromBc1(src, off, bpr, w, h) {
+    const bx = w + 3 >> 2, by = h + 3 >> 2, need = bx * by * 4;
+    if (scratch.length < need) scratch = new Uint32Array(Math.max(need, scratch.length * 2));
+    const out = scratch;
+    let o = 0;
+    for (let y = 0; y < by; y++) for (let x = 0, p = off + y * bpr; x < bx; x++, p += 8, o += 4) {
+      const c0 = src[p] | src[p + 1] << 8, c1 = src[p + 2] | src[p + 3] << 8;
+      const four = c0 > c1, bits = src[p + 4] | src[p + 5] << 8 | src[p + 6] << 16 | src[p + 7] << 24;
+      if (!four && bits & bits >>> 1 & 0x55555555) { punch(c0, c1, bits); out[o] = B[0]; out[o + 1] = B[1]; out[o + 2] = B[2]; out[o + 3] = B[3]; continue; }
+      let r0 = (c0 >> 11) * 255 / 31 | 0, r1 = (c1 >> 11) * 255 / 31 | 0, g0 = (c0 >> 5 & 63) * 255 / 63 | 0, g1 = (c1 >> 5 & 63) * 255 / 63 | 0,
+        b0 = (c0 & 31) * 255 / 31 | 0, b1 = (c1 & 31) * 255 / 31 | 0, f = 0;
+      if (r1 + g1 + b1 < r0 + g0 + b0) { let t = r0; r0 = r1; r1 = t; t = g0; g0 = g1; g1 = t; t = b0; b0 = b1; b1 = t; f = 1; }
+      out[o] = (four ? 0x10042 : 0x10051) | r0 << 17 | r1 << 25;
+      out[o + 1] = r1 >> 7 | g0 << 1 | g1 << 9 | b0 << 17 | b1 << 25;
+      out[o + 2] = b1 >> 7;
+      if (four) { const t = W4[f]; out[o + 3] = t[bits & 255] << 24 | t[bits >>> 8 & 255] << 16 | t[bits >>> 16 & 255] << 8 | t[bits >>> 24]; }
+      else { const t = W3[f]; out[o + 3] = t[bits & 1023] << 24 | t[bits >>> 10 & 1023] << 16 | t[bits >>> 20 & 1023] << 8 | t[bits >>> 30] & 0xc0; }
+    }
+    stat.blocks += bx * by;
+    return new Uint8Array(out.buffer, 0, need * 4);
+  }
+  return { fromBc1, stat };
+})();
+// <<< astc encoder
+// BC1 as ASTC on adapters without BC. globalThis.RN_ASTC = true | false (an init script, ?gpuworker=0) overrides it for a test.
+const ASTC_ON = true;
+const ETC2_ON = true;
+// ---- Universal GPU pass eliminations (self-contained WGSL helpers; verified on ch2_street.gpk 1448..1452) ----
+// PS127014 AA: the 8 outer taps only matter when the center sample r3 is invalid (r0.z < 0); sample r3 first and branch.
+function rnGfxAaBranch(code) {
+  if (!code.includes('r0.z = dot(r2.xyz, r4.xyz);') || !code.includes('r0 = select(r1, r3, r0.zzzz >= vec4f(0.0));')) return code;
+  const startMarker = '  r1 = vec4f((up.pc[74].xx * r0.xy + i.t0.xy), r1.zw);';
+  const endMarker = '  r0 = select(r1, r3, r0.zzzz >= vec4f(0.0));';
+  const i0 = code.indexOf(startMarker), i1 = code.indexOf(endMarker);
+  if (i0 < 0 || i1 < 0) return code;
+  const block = code.slice(i0, i1)
+    .replaceAll('textureSample(x8, s8, ', 'textureSampleLevel(x8, s8, ')
+    .replace(/textureSampleLevel\(x8, s8, ([^;]+)\);/g, 'textureSampleLevel(x8, s8, $1, 0.0);');
+  const before = code.slice(0, i0);
+  const after = code.slice(i1 + endMarker.length);
+  return before + '  r3 = textureSampleLevel(x8, s8, i.t0.xy, 0.0);\n  if (r0.z < 0.0) {\n' + block.replace('  r3 = textureSampleLevel(x8, s8, i.t0.xy, 0.0);\n', '') + '    r0 = r1;\n  } else {\n    r0 = r3;\n  }' + after;
+}
+// Safe d3d_rcp(d3d_rsq(x)) -> sqrt(abs(x)) folding. If the dst is clobbered later, save abs(x) before tmp changes.
+function rnGfxFoldRsqRcp(code) {
+  const lines = code.split('\n');
+  let changed = 0;
+  for (let i = 0; i < lines.length - 1; i++) {
+    const m1 = lines[i].match(/^(\s*)(r\d+\.[xyzw]) = d3d_rsq\(([^;]+)\);$/);
+    if (!m1) continue;
+    const [, indent, tmp, expr] = m1;
+    const tmpEsc = tmp.replace('.', '\\.');
+    const m2 = lines[i + 1].match(new RegExp(`^\\s*(r\\d+\\.[xyzw]|o\\.\\w+|oC\\d+\\.\\w+) = d3d_rcp\\(${tmpEsc}\\);$`));
+    if (!m2) continue;
+    const dst = m2[1];
+    const tmpRe = new RegExp(`\\b${tmpEsc}\\b`);
+    if (dst === tmp) {
+      lines[i] = `${indent}${dst} = sqrt(abs(${expr}));`;
+      lines[i + 1] = `${indent}// rsq+rcp folded`;
+    } else {
+      const rest = lines.slice(i + 2).join('\n');
+      if (!tmpRe.test(rest)) {
+        lines[i] = `${indent}${dst} = sqrt(abs(${expr}));`;
+        lines[i + 1] = `${indent}// rsq+rcp folded`;
+      } else {
+        lines[i] = `${indent}let _rsq_in_${i} = abs(${expr}); ${tmp} = select(select(inverseSqrt(_rsq_in_${i}), 3.4028234e38, _rsq_in_${i} == 0.0), 1.0, _rsq_in_${i} == 1.0);`;
+        lines[i + 1] = `${indent}${dst} = sqrt(_rsq_in_${i});`;
+      }
+    }
+    changed++;
+  }
+  return changed ? lines.join('\n') : code;
+}
+// Shader content tags: _RainOrSnow particles, PS17159 identity gamma, and SSAO P3/P4/P5 passes (no hardcoded D3D9 IDs).
+function rnGfxShaderTags(code, isPs) {
+  const ssaoBlur = isPs && code.includes('1.53787005e-05, 0.00392156886');
+  return {
+    isSnow: isPs && code.includes('x10, s10, r0.xz') && (code.match(/discard/g) || []).length >= 4,
+    isGamma: isPs && code.includes('d3d_log(r0.x)') && code.includes('up.pc[0].x') && code.includes('exp2(r0.x)') && code.length < 1500,
+    isSsaoGen: isPs && code.includes('0.00420984579') && code.includes('0.188679248'),
+    isSsaoHBlur: ssaoBlur && code.includes('oC0 = vec4f(r5.xyz, oC0.w)'),
+    isSsaoVBlur: ssaoBlur && code.includes('oC0 = vec4f(k0.zzz, oC0.w)'),
+  };
+}
 async function openGpu(M, canvas, report, onFirst, opts) {
   const adapter = await gpuAdapter(opts.compat);
-  // Every one is optional, with its own fallback: no BC -> CPU BC1/2/3 decode to rgba8unorm; no BC 3D -> the same for
+  // Every one is optional, with its own fallback: no BC -> BC1 as ASTC 4x4 where there is ASTC, else CPU BC1/2/3 decode to rgba8unorm; no BC 3D -> the same for
   // volume textures; no float32-filterable -> unfilterable sample type (nearest); no float32-blendable -> blend off on
   // 32-bit float targets. Depth is always depth24plus-stencil8 (core), so depth32float-stencil8 is not asked for.
   // Limits stay at the WebGPU defaults, the floor every conformant adapter (integrated, mobile, D3D12, Vulkan) meets.
   const want = ['texture-compression-bc', 'texture-compression-bc-sliced-3d', 'float32-filterable', 'float32-blendable'];
   const requiredFeatures = want.filter(f => adapter.features.has(f));
+  // Asked for only without BC, so an adapter with BC keeps its device and its path unchanged.
+  const wantAstc = (globalThis.RN_ASTC ?? ASTC_ON) && !adapter.features.has('texture-compression-bc') && adapter.features.has('texture-compression-astc');
+  if (wantAstc) requiredFeatures.push('texture-compression-astc');
+  // BC2/BC3 -> ETC2-RGBA8 (8-level EAC alpha, 4x smaller than RGBA8) on non-BC adapters (iOS Safari, Android Mali/Adreno).
+  const wantEtc2 = (globalThis.RN_ETC2 ?? ETC2_ON) && !adapter.features.has('texture-compression-bc') &&
+    adapter.features.has('texture-compression-etc2') && typeof globalThis.BC2ETC_GPU === 'function' &&
+    (adapter.limits.maxStorageBuffersPerShaderStage ?? 4) >= 2;
+  if (wantEtc2) requiredFeatures.push('texture-compression-etc2');
   const device = await adapter.requestDevice({ requiredFeatures, requiredLimits: stageLimits(adapter) });
   const acct = opts.reportStats ? installAcct(device) : null;   // ?gpustats=1: wraps every create* call, off in play
   const has = f => device.features.has(f);
   // Compatibility mode (OpenGL ES 3.1 / D3D11 adapters) has no bgra8unorm-srgb and binds a texture with one view dimension
   // only: D3DFMT_A8R8G8B8 lives as rgba8unorm there (red and blue swapped on upload and readback) and cubes say so up front.
   const compat = 'maxStorageBuffersInVertexStage' in device.limits && !has('core-features-and-limits');
+  const splitPreSubmit = compat || /adreno|qualcomm|mali/i.test(`${adapter.info?.vendor || ''} ${adapter.info?.architecture || ''}`);
+  const useAstc = wantAstc && !compat;   // compatibility mode keeps RGBA8: not tested there
+  const useEtc2 = wantEtc2 && has('texture-compression-etc2');
+  let etcConv = null, etcUsed = 0;
+  const etcDying = [];
+  if (useEtc2) {
+    try {
+      const c = globalThis.BC2ETC_GPU(device);
+      await c.pipelineReady;
+      etcConv = c;
+    } catch (e) {
+      report?.('gpu.js: bc2etc_gpu init failed, using RGBA8 fallback: ' + (e?.message || e));
+    }
+  }
   const cfmt = f => compat && f === 'bgra8unorm' ? 'rgba8unorm' : f;
   const swapRB = (u8, off, len) => {
     const o = u8.slice(off, off + len), v = new Uint32Array(o.buffer, 0, len >>> 2);
@@ -977,20 +1559,73 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const SRGB = compat ? {} : SRGB_CORE;
   const useBundle = opts.bundle !== false && dtOk && !compat;
   let curUniBase = 0, emptyPsMod = null, restoreGen = 0;
-  const getEmptyPsMod = () => emptyPsMod || (emptyPsMod = device.createShaderModule({ code: '@fragment fn main() -> @location(0) vec4f { return vec4f(0.0); }' }));
+  const EMPTY_PS = '@fragment fn main() -> @location(0) vec4f { return vec4f(0.0); }';
+  const pipeText = new WeakMap();        // WebKit: shader module -> its WGSL, pipeline layout -> its entries, for web/pipe_helper.js
+  const getEmptyPsMod = () => {
+    if (!emptyPsMod) { emptyPsMod = device.createShaderModule({ code: EMPTY_PS }); pipeText.set(emptyPsMod, EMPTY_PS); }
+    return emptyPsMod;
+  };
   const missing = want.filter(f => !requiredFeatures.includes(f));
   report(`gpu.js: adapter ${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}; features ${requiredFeatures.join(' ')}${missing.length ? '; fallback for ' + missing.join(' ') : ''}; bundle=${useBundle ? 'dt+icb' : dtOk ? 'off' : 'off (no vertex storage)'}${compat ? '; compatibility mode' : ''}`);
-  let errors = 0, lost = false;
-  device.addEventListener('uncapturederror', e => { if (errors++ < 30) report('webgpu: ' + (e.error?.message || e.error || 'unknown')); });
-  device.lost.then(i => {
-    lost = true;
-    report(`webgpu: device lost (${i.reason}): ${i.message}`);
-    postAnswered();                        // answers still in flight on the old device will never come
-    Atomics.notify(M.HEAP32, box + B_SEQ);  // the pump may be parked: it wakes, sees the loss and ends
-    opts.onLost();
-  });
+  let errors = 0, lost = false, stopped = false, pumping = false;
+  let pcTimer = 0, paceTimer = 0, rafTimer = 0, paceRafOn = true, paceHeld = null;
+  const onLoss = gpuWaitGroup(), onAbort = gpuWaitGroup();
   const fail = msg => { throw new Error('gpu.js: ' + msg); };
   const once = new Set(), note = (k, msg) => { if (!once.has(k)) { once.add(k); report('gpu.js: ' + msg); } };
+  const box = M._rn_gpu_mailbox() >>> 2;
+  // A worker that grows the heap leaves this thread's views at the old length (Emscripten refreshes them only in its own
+  // glue): past it, subarray() is empty and h[i] is undefined ("command 0"). Call before reading a guest address.
+  if (!M.HEAPF32 || M.HEAPF32.buffer !== M.HEAPU8.buffer) M.HEAPF32 = new Float32Array(M.HEAPU8.buffer);
+  const views = () => {
+    const b = M.wasmMemory?.buffer;
+    if (b && M.HEAPU8.buffer !== b) {
+      M.HEAPU8 = new Uint8Array(b); M.HEAP32 = new Int32Array(b); M.HEAPU32 = new Uint32Array(b); M.HEAPF32 = new Float32Array(b);
+    }
+  };
+  views();
+  // What the game has asked for up to the last packet run, in the mailbox's own counts: the answers a lost device owes.
+  const asked = { shown: Atomics.load(M.HEAP32, box + B_SHOWN), reads: Atomics.load(M.HEAP32, box + B_READS), queries: Atomics.load(M.HEAP32, box + B_QUERIES) };
+  function postAnswered() {
+    for (const [w, n] of [[B_SHOWN, asked.shown], [B_READS, asked.reads], [B_QUERIES, asked.queries]]) { Atomics.store(M.HEAP32, box + w, n | 0); ringNotify(M.HEAP32, box, w); }
+  }
+  const writeGuest32 = (ptr, v) => {
+    views();
+    if (ptr && ptr % 4 === 0 && ptr + 4 <= M.HEAPU8.length) {
+      if (typeof SharedArrayBuffer !== 'undefined' && M.HEAPU32.buffer instanceof SharedArrayBuffer) {
+        Atomics.store(M.HEAPU32, ptr >>> 2, v >>> 0);
+      } else {
+        M.HEAPU32[ptr >>> 2] = v >>> 0;
+      }
+    } else note('qptr', `query result pointer ${ptr} outside the heap (replay dump?)`);
+  };
+  const qPending = [], qLiveEnds = new Set();
+  function answerPendingQueriesOnLost() {
+    for (const ends of qLiveEnds) {
+      for (let ei = 0; ei < ends.length; ei++) if (ends[ei].kind === 1) writeGuest32(ends[ei].ptr, 1024);
+    }
+    qLiveEnds.clear();
+    for (let ei = 0; ei < qPending.length; ei++) if (qPending[ei].kind === 1) writeGuest32(qPending[ei].ptr, 1024);
+    qPending.length = 0;
+  }
+  device.addEventListener('uncapturederror', e => { if (!lost && errors++ < 30) report('webgpu: ' + (e.error?.message || e.error || 'unknown')); });
+  device.lost.then(i => {
+    if (lost) return;
+    lost = true;
+    onLoss.cancel();
+    onAbort.cancel();
+    report(`webgpu: device lost (${i.reason}): ${i.message}`);
+    if (pcTimer) { clearTimeout(pcTimer); pcTimer = 0; }
+    if (paceTimer) { clearTimeout(paceTimer); paceTimer = 0; }
+    if (rafTimer) { clearInterval(rafTimer); rafTimer = 0; }
+    paceRafOn = false; paceHeld = null;
+    if (pumping) {
+      views();
+      answerPendingQueriesOnLost();
+      postAnswered();                        // answers still in flight on the old device will never come
+      Atomics.notify(M.HEAP32, box + B_SEQ);  // the pump may be parked: it wakes, sees the loss and ends
+    }
+    opts.onLost?.();
+  });
 
   // Safari/WebKit compatibility: probe whether queue.writeBuffer/writeTexture accept SharedArrayBuffer-backed views.
   // On Chrome and modern WebKit this is true (zero-copy); older WebKit builds fall back to a slice copy.
@@ -1028,27 +1663,16 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     device.createRenderPipeline({ layout: 'auto', vertex: { module: m, entryPoint: 'vs', buffers: [{ arrayStride: 4, attributes: [{ shaderLocation: 0, offset: 0, format: 'unorm8x4-bgra' }] }] },
       fragment: { module: m, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] } });
   } catch { bgraOk = false; }
-  if (await device.popErrorScope().catch(() => null)) bgraOk = false;
+  if (await onLoss.wait(device.popErrorScope().catch(() => null))) bgraOk = false;
 
   const ctx = canvas.getContext('webgpu');
   const screenFormat = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format: screenFormat, alphaMode: 'opaque', usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST });
-  const box = M._rn_gpu_mailbox() >>> 2;
-  // A worker that grows the heap leaves this thread's views at the old length (Emscripten refreshes them only in its own
-  // glue): past it, subarray() is empty and h[i] is undefined ("command 0"). Call before reading a guest address.
-  if (!M.HEAPF32 || M.HEAPF32.buffer !== M.HEAPU8.buffer) M.HEAPF32 = new Float32Array(M.HEAPU8.buffer);
-  const views = () => {
-    const b = M.wasmMemory?.buffer;
-    if (b && M.HEAPU8.buffer !== b) {
-      M.HEAPU8 = new Uint8Array(b); M.HEAP32 = new Int32Array(b); M.HEAPU32 = new Uint32Array(b); M.HEAPF32 = new Float32Array(b);
-    }
-  };
-  // What the game has asked for up to the last packet run, in the mailbox's own counts: the answers a lost device owes.
-  const asked = { shown: Atomics.load(M.HEAP32, box + B_SHOWN), reads: Atomics.load(M.HEAP32, box + B_READS), queries: Atomics.load(M.HEAP32, box + B_QUERIES) };
-  function postAnswered() {
-    for (const [w, n] of [[B_SHOWN, asked.shown], [B_READS, asked.reads], [B_QUERIES, asked.queries]]) { Atomics.store(M.HEAP32, box + w, n | 0); ringNotify(M.HEAP32, box, w); }
-  }
   if (M.HEAPU32[box + B_ABI] !== GPU_ABI) fail(`host/gpu.h is ABI ${M.HEAPU32[box + B_ABI]}, this file ${GPU_ABI}`);
+  const ownStore = opts.ownStore || null;
+  const ownTexBc = opts.ownTexBc || new Map();
+  Atomics.store(M.HEAP32, box + B_OWN, ownStore && !ownStore.failed ? 1 : 2);
+  if (ownStore) ownStore.onFail = () => { Atomics.store(M.HEAP32, box + B_OWN, 2); report('gpu.js: ownStore: disk full, the game keeps its copies in memory from here on'); };
   // ids are < 131072 (host/gpu.h GPU_MAXID): arrays behind a Map-shaped face with O(1) live size tracking
   class IdMap {
     constructor() { this.a = []; this.size = 0; }
@@ -1070,7 +1694,8 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const paceSab = opts.paceSab || null;
   const paceIv = paceSab ? new Float32Array(paceSab, 0, 1024) : new Float32Array(1024);
   const paceHdr = paceSab ? new Int32Array(paceSab, 4096, 4) : null;
-  const RN_PACE = globalThis.RN_PACE = { shown: paceHdr ? paceHdr[1] : 0, iv: paceIv, n: paceHdr ? paceHdr[0] : 0, last: 0 };   // a replaced device goes on counting
+  const prevPace = !paceHdr && opts.restore ? globalThis.RN_PACE : null;
+  const RN_PACE = globalThis.RN_PACE = { shown: paceHdr ? paceHdr[1] : (prevPace?.shown || 0), iv: prevPace?.iv || paceIv, n: paceHdr ? paceHdr[0] : (prevPace?.n || 0), last: prevPace?.last || 0 };   // a replaced device goes on counting
   const recordPace = () => {
     RN_PACE.shown++;
     const now = performance.now();
@@ -1200,8 +1825,11 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   // opts.fps (light preset: 30) paces the game at a whole fraction of the display rate: every 2nd vsync at 60 Hz, every 4th
   // at 120 Hz. A frame then has two vsyncs of budget, so a spike shorter than that never reaches the screen.
   // `period` stays the vsync period (the grid every slot snaps to); `step` is the spacing between released frames.
-  const paceDiv = hz => opts.fps > 0 ? Math.max(1, Math.round(hz / opts.fps)) : 1;
-  let period = 1000 / (opts.hz || 60), step = period * paceDiv(opts.hz || 60), paceRafOn = true, vsyncT = 0, pacePerV = 0;
+  // At 30 fps and below the divisor rounds up, so the cap is never exceeded (100 Hz: 25 fps, not 33).
+  // opts.adaptFps (light preset without ?fps=): starts at opts.fps and goes to 60 while the measured frames fit (paceGovern below).
+  let paceCap = 0;                                // the governor's cap; 0: opts.fps rules
+  const paceDiv = (hz, cap = paceCap || opts.fps) => cap > 0 ? Math.max(1, (cap <= 30 ? Math.ceil : Math.round)(hz / cap)) : 1;
+  let period = 1000 / (opts.hz || 60), step = period * paceDiv(opts.hz || 60), vsyncT = 0, pacePerV = 0;
   const paceJudder = globalThis.RN_JUDDER = { vsyncs: 0, repeats: 0, drops: 0 };
   if (presentMode === 'paced' && !opts.hz && typeof requestAnimationFrame === 'function') {
     const iv = [];
@@ -1210,7 +1838,9 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       if (last && t > last) iv.push(t - last);
       // Live judder meter: per display interval, 0 Presents = repeat, >= 2 = drop (one never shown).
       if (pacePerV === 0 && pacePres && t - pacePres < 100) paceJudder.repeats++; else if (pacePerV > 1) paceJudder.drops += pacePerV - 1;
+      if (paceHdr) { Atomics.store(paceHdr, 2, paceJudder.repeats); Atomics.store(paceHdr, 3, paceJudder.drops); }   // the page reads what the screen did, not only how often the game submitted
       paceJudder.vsyncs++; pacePerV = 0;
+      if (!jitOn) Atomics.store(M.HEAP32, box + B_PERIOD, Math.round(period * 1000));
       last = t; vsyncT = t;                       // rAF timestamp = start of this display frame: the PLL phase reference
       if (feelOn && feelTimelineOn) {
         if (feelRafs.length >= 2400) feelRafs.shift();
@@ -1236,8 +1866,21 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     };
     requestAnimationFrame(tick);
   }
-  let paceDue = 0, paceTimer = 0;
+  let paceDue = 0;
   const paceDues = [];                            // display slots of frames drawn but not yet released to the guest
+  // Backpressure (from SR3-RE e421ab9): cap submitted frames in flight on the GPU so slow or thermally throttled GPUs
+  // cannot pile up unbounded frames in driver queues (cuts GPU RAM, heat, lag, and TDR/device-lost pressure).
+  const FRAMES_AHEAD = Math.max(1, (opts.framesAhead | 0) || 2);
+  let gpuSent = 0, gpuFinished = 0;
+  const gpuBehind = () => opts.gpuBackpressure !== false && (gpuSent - gpuFinished) >= FRAMES_AHEAD;
+  const trackGpuSubmit = () => {
+    const n = ++gpuSent;
+    const fin = () => {
+      if (n > gpuFinished) gpuFinished = n;
+      if (presentMode === 'paced') paceRun();
+    };
+    device.queue.onSubmittedWorkDone().then(fin, fin);
+  };
   // Phase lock (PLL): snap every display slot to the rAF vsync grid + offset so the guest's next Present lands
   // mid-interval (+-period/2 tolerance against compositor latch jitter). Free-runs when rAF is stale or opts.pll===false.
   const jitOn = !!opts.jit && presentMode === 'paced';
@@ -1274,16 +1917,82 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   function holdVsyncs(ready, period, step) {
     return ready.length < 8 ? 0 : Math.min(Math.round(step / period) - 1, Math.floor((Math.max(...ready) + 1.5) / period));
   }
+  // Light preset: 30 fps is where it starts, not where it stays. `g` is the governor's state, called once per Present in play.
+  // Up: a trial. At 30 fps the computer lowers its clocks and the same work looks up to twice as long, so the medians of 120 frames
+  // (guest work; release to GPU done) rule it out only when even half of them misses 60. Down: over 5 % late frames in two windows of
+  // 120 running, or 25 late in one, at once; the first second of a trial does not count, the clocks are still rising. Every fall doubles
+  // the wait before the next try (10 s to 5 min), so a computer that cannot hold 60 settles at an even 30. Returns the new cap or 0.
+  function paceGovern(g, now, gap, guestMs, readyMs) {
+    if (!(gap > 0 && gap < 250)) { g.a.length = g.b.length = g.n = g.late = g.bad = g.fast = 0; g.ahead &&= g.cap === 30; return 0; }   // a load, not play
+    if (g.cap === 60) {
+      g.n++; if (gap > g.slot * 1.5) g.late++;
+      // Seven misses already exceed the 5% budget. Before halving the rate, let a long
+      // frame borrow time from its neighbours. Give the slot back on a quiet stretch.
+      if (g.canQueue && !g.ahead && g.late > 6) {
+        g.ahead = true; g.n = g.late = g.bad = g.fast = 0;
+        return 0;
+      }
+      if (g.ahead && guestMs < g.slot * 0.75) g.fast++;
+      if (now - g.since < 1000) { if (g.ahead || !g.canQueue) g.n = g.late = g.fast = 0; return 0; }
+      if (g.n < 120 && !(g.late > 24)) return 0;
+      if (g.fast >= 114 && !g.late) g.ahead = false;
+      g.fast = 0;
+      const share = g.late / g.n; g.n = g.late = 0;
+      g.bad = share > 0.05 ? g.bad + 1 : 0;
+      if (g.bad < 2 && share <= 0.2) { if (now - g.since > 60000) g.rest = 10000; return 0; }
+      g.ahead = !!g.reserve; g.cap = 30; g.bad = 0; g.next = now + g.rest; g.rest = Math.min(g.rest * 2, 300000); g.a.length = g.b.length = 0;
+      return 30;
+    }
+    // At 30: a picture kept in reserve. The game may start a frame while the last one is being drawn, not when it is shown, so a frame has two
+    // steps to be ready instead of one and a slow one never reaches the screen. It costs one step of input lag, so only a computer that missed
+    // two refreshes in 600 frames keeps it, until a long stretch (`keep` frames, longer every time) would have missed fewer without it.
+    // That computer also stops drawing pictures between steps (`noMid`), which cost its processor a third of the step, until it has the room.
+    if (g.canQueue) {
+      if (!g.ahead && gap > g.slot * 2.5) g.miss = (g.miss || 0) + 1;
+      g.seen30 = (g.seen30 || 0) + 1; g.hot = (g.hot || 0) + (guestMs > g.slot * 1.8); g.warm = (g.warm || 0) + (guestMs > g.slot * 1.2);
+      const again = () => { g.seen30 = g.miss = g.hot = g.warm = 0; };
+      if (!g.ahead && g.miss > 1) { g.ahead = g.reserve = g.noMid = true; again(); }
+      else if (g.ahead || g.noMid) {
+        if (g.hot > (g.keep ||= 1800) / 600) again();
+        else if (g.seen30 >= g.keep) { g.ahead = g.reserve = false; g.noMid = g.warm > g.keep / 20; again(); g.keep = Math.min(g.keep * 2, 18000); }
+      } else if (g.seen30 >= 600) again();
+    }
+    g.a.push(guestMs); g.b.push(readyMs);
+    if (g.a.length < 120) return 0;
+    const mid = v => v.slice().sort((x, y) => x - y)[60], a = mid(g.a), b = mid(g.b), fits = a < g.slot * 1.9 && b < g.slot * 3;
+    g.seen = [+a.toFixed(1), +b.toFixed(1)];
+    g.a.length = g.b.length = 0;
+    if (!fits || g.reserve || now < g.next) return 0;      // a computer that misses 30 does not try 60
+    g.cap = 60; g.since = now; g.n = g.late = g.bad = 0; g.ahead = false;
+    return 60;
+  }
   // PACE-DECIDE-END
+  const gov = opts.adaptFps && presentMode !== 'immediate' && !jitOn ? { canQueue: presentMode === 'raf' && opts.queueTrial, ahead: false, fast: 0, cap: 30, slot: 0, n: 0, late: 0, bad: 0, since: 0, next: 0, rest: 10000, a: [], b: [], seen: null } : null;
+  // One Present in play: lets the governor move the cap (both modes that wait for the screen).
+  const governPace = (now, playing, guestMs) => {
+    if (gov && playing) {
+      const hz = 1000 / period;
+      gov.slot = period * Math.max(1, Math.round(hz / 60));
+      const cap = paceGovern(gov, now, pacePres ? now - pacePres : 0, guestMs, readyQ.length ? readyQ[readyQ.length - 1] : 99);
+      if (cap || gov.seen !== gov.told) globalThis.rnRumPace?.(gov.cap, gov.told = gov.seen, !!cap, +!!gov.ahead + 2 * !!gov.noMid);
+      if (cap) {
+        paceCap = cap; step = period * paceDiv(hz); readyQ.length = 0;
+        report(`gpu.js: light preset paced at ${cap} fps`);
+      }
+    }
+    pacePres = now;
+  };
+  let govDraws = 0;                               // draws of this frame in packets before the one that presents
   const readyQ = [];
-  let paceHeld = null;                            // {at: vsync slot, draw}: a finished frame not on the canvas yet
-  const drawHeld = () => { const f = paceHeld; paceHeld = null; if (f && !lost) f.draw(); };
+  const drawHeld = () => { const f = paceHeld; paceHeld = null; if (f && !lost && !stopped) f.draw(); };
   const paceRun = (nowArg, fromRaf) => {
+    if (lost || stopped) return;
     const now = nowArg || performance.now();
     const rafDirect = fromRaf && pacePhi === 0;
     const tol = rafDirect ? 2.5 : (jitOn ? 0.6 : 0.5);
     let released = false;
     while (paceDues.length && paceDues[0] <= now + tol) {
+      if (gpuBehind()) { cumStats.gpuBackpressureHolds = (cumStats.gpuBackpressureHolds || 0) + 1; break; }
       if (paceHeld) drawHeld();                   // no rAF came: before the guest draws over the back buffer
       paceDues.shift(); paceRel = now; shown(); released = true;
       if (feelOn) {
@@ -1297,7 +2006,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       if (rafDirect) break; // at most 1 release per vsync tick: prevents post-spike frame bursts
     }
     if (released && paceTimer) { clearTimeout(paceTimer); paceTimer = 0; }
-    if (paceDues.length && !paceTimer) {
+    if (paceDues.length && !paceTimer && !gpuBehind()) {
       const rafLive = opts.pll !== false && pacePhi === 0 && vsyncT && now - vsyncT < 2 * period;
       const delay = Math.max(rafLive ? 4 : 0, paceDues[0] - now + (rafLive ? 4 : 0));
       paceTimer = setTimeout(() => { paceTimer = 0; paceRun(); }, delay);
@@ -1344,10 +2053,10 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     feelFrames.push(rec);
   }
   function feelAnalyzeCapture(buf, presId, hasCenter) {
-    const p = buf.mapAsync(GPUMapMode.READ).then(() => true, () => false);
+    const p = onLoss.wait(buf.mapAsync(GPUMapMode.READ).then(() => true, () => false));
     feelCapChain = feelCapChain.then(async () => {
       const ok = await p;
-      if (!ok) { buf.destroy(); return; }
+      if (!ok || lost) { try { buf.destroy(); } catch {} return; }
       const u8 = new Uint8Array(buf.getMappedRange());
       const small = new Uint8Array(160 * 90);
       for (let y = 0; y < 90; y++) {
@@ -1451,7 +2160,8 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     const e = device.createCommandEncoder();
     e.copyTextureToBuffer({ texture: q.tex }, { buffer: buf, bytesPerRow: row }, [q.w, q.h]);
     device.queue.submit([e.finish()]);
-    await buf.mapAsync(GPUMapMode.READ);
+    const ok = await onLoss.wait(buf.mapAsync(GPUMapMode.READ).then(() => true, () => false));
+    if (!ok || lost) { try { buf.destroy(); } catch {} return null; }
     const src = new Uint8Array(buf.getMappedRange()), rgba = new Uint8ClampedArray(q.w * q.h * 4);
     for (let y = 0; y < q.h; y++) for (let x = 0; x < q.w; x++) {
       const i = y * row + 4 * x, o = 4 * (y * q.w + x);
@@ -1500,6 +2210,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     if (feelRec) feelRec.t_submit = +feelNow().toFixed(3);
     if (jitOn || (feelRec && feelCapOn)) {
       device.queue.onSubmittedWorkDone().then(() => {
+        if (lost) return;
         const tDonePerf = performance.now();
         if (feelRec && feelCapOn) feelRec.t_gpu_done = +(tDonePerf + feelOffset).toFixed(3);
         if (jitOn) {
@@ -1518,6 +2229,9 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     syncCanvasSize(w, th);
     let capInfo = null;
     if (!suppress) {
+      // The canvas copy goes in a submit of its own. WebGPU drops a whole command buffer for one invalid command; with the copy
+      // in it the canvas came out black (players: "the whole screen flickers black"). Alone, a lost frame repeats the last picture.
+      flushEnc();
       if (!aaOn && gammaId && canvas.width === w && canvas.height === th && rt.fmt === screenFormat) {
         enc().copyTextureToTexture({ texture: rt.tex }, { texture: ctx.getCurrentTexture() }, [w, th]);
       } else {
@@ -1540,22 +2254,79 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     prevDraws = curTotDraws;
     if (feelRec) feelRec.draws = frameDraws;
     flushEnc();
+    if (held && !suppress) trackGpuSubmit();
     finishQueries();
     feelFinishSubmit(capInfo, feelRec);
     recordPace();
     pacePerV++;
     if (!suppress) {
       lastQ = { w, h: th, tex: rt.tex };
-      if (firstFrame) { firstFrame = false; onFirst(); pcPump(); }
+      if (firstFrame) { firstFrame = false; onFirst(); pcPump(); guessScene(); }
     }
     if (!held) shown();
   }
   const raf = typeof requestAnimationFrame === 'function' ? requestAnimationFrame : fn => setTimeout(fn, 16);
-  function showQueued() {
+  let rafSince = 1e9, rafLast = 0; const rafIv = [];
+  // The host waits for one Present. A step (its one picture, or the halfway picture of a step drawn twice) is acknowledged exactly once:
+  // when it leaves the queue, or earlier, while a picture is kept in reserve (gov.ahead), as soon as it is the only step waiting. The mark
+  // stays with the step, so turning the reserve on or off in between can neither lose an answer nor give two.
+  function ackStep(q) { q.acked = true; paceRel = performance.now(); shown(); }
+  // With the reserve on and nothing waiting to be shown, the game may go on while this packet is still being drawn: its render thread and this
+  // worker then work side by side instead of taking turns (4.6 + 3.5 ms of every frame on an M4). `early` marks the step that was answered so.
+  let early = false, relAt = 0;
+  function ackEarly(h, i, end) {
+    const cameAt = performance.now(); relAt = paceRel;
+    if (!gov?.ahead || early || !lastPlaying || shownQ.some(q => !q.second)) return;
+    let n = 0; for (; i < end; i += 1 + (h[i] >>> 8)) if ((h[i] & 255) === GPU_PRESENT) n++;
+    if (n === 1) { early = true; asked.shown++; paceRel = cameAt; shown(); }
+  }
+  let lastPlaying = false;
+  function releaseHead() {
+    if (!gov?.ahead) return;
+    let head = null;
+    for (const q of shownQ) if (!q.second) { if (head) return; head = q; }
+    if (head?.playing && !head.acked) ackStep(head);
+  }
+  // The GPU draws every step twice; when one picture takes it more than most of a refresh, the second would cost a late one: once a step again, and a new try later.
+  function midLoad() {
+    const t0 = performance.now();
+    device.queue.onSubmittedWorkDone().then(() => {
+      T.gms.push(performance.now() - t0); if (T.gms.length < 40) return;
+      const g = T.gms.sort((a, b) => a - b)[24]; T.gms = []; cumStats.midGpuMs = +g.toFixed(1);
+      if (g > 0.85 * period) { T.off = performance.now() + T.rest; T.rest = Math.min(2 * T.rest, 300000); report(`gpu.js: one picture a step for a while (GPU ${g.toFixed(1)} ms)`); } else T.rest = 10000;
+    }, () => {});
+  }
+  function retireHead(q) {
+    if (q.second) { if (T.q === q) playTape(); freeQ.push(q); return; }          // its step was acknowledged with the first picture
+    if (!q.hold) freeQ.push(q);
+    if (!q.acked) ackStep(q);
+    q.acked = false;                             // the texture comes back as another step
+    releaseHead();
+  }
+  function showQueued(t = performance.now()) {
     if (lost) return;
     raf(showQueued);
+    // A cap below the display rate (light preset) shows a frame every `step / period` refreshes, counted, not timed.
+    const n = Math.max(1, Math.round(step / period)), slow = rafLast && t - rafLast > 1.5 * period ? Math.round((t - rafLast) / period) : 1;
+    if (rafLast && t > rafLast && rafIv.push(t - rafLast) === 32) {
+      const hz = 1000 / rafIv.sort((x, y) => x - y)[12], snap = [75, 90, 100, 120, 144, 165, 240].find(v => Math.abs(hz - v) / v < 0.08);
+      if (hz > 30 && !opts.hz) { const to = hz < 68 ? 60 : (snap || hz); period = 1000 / to; step = period * paceDiv(to); }
+      rafIv.length = 0;
+    }
+    Atomics.store(M.HEAP32, box + B_PERIOD, Math.round(period * 1000));   // the game's frame clock follows this beat (host/win32.c frame_clock)
+    rafLast = t; rafSince += slow;
+    if (shownQ[0]?.mid) {
+      if (rafSince < n - (n >> 1)) return;
+      if (rafSince >= n && shownQ[1]?.second) { retireHead(shownQ.shift()); cumStats.midDropped = (cumStats.midDropped || 0) + 1; if (feelOn) { const dr = feelRafFifo.shift(); if (dr) { dr.dropped = true; dr.t_shown = +feelNow().toFixed(3); } } }
+    } else if (rafSince < n) return;
+    if (shownQ.length && gpuBehind()) { cumStats.gpuBackpressureHolds = (cumStats.gpuBackpressureHolds || 0) + 1; return; }
     const q = shownQ.shift();
-    if (!q) return;
+    if (q && !q.mid) rafSince = 0;
+    if (q?.second && T.q === q) playTape();
+    if (!q) {                                     // a refresh with nothing new: the player sees the last picture again
+      if (RN_PACE.last && performance.now() - RN_PACE.last < 250) { paceJudder.repeats++; if (paceHdr) Atomics.store(paceHdr, 2, paceJudder.repeats); }
+      return;
+    }
     try {
       syncCanvasSize(q.w, q.h);
       if (!q.hold) {
@@ -1564,25 +2335,27 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         const rr = feelOn ? feelRafFifo.shift() : null;
         const capInfo = feelOn ? feelAfterScreen(e, q.tex, q.bind, q.w, q.h, rr ? rr.presId : ((frameNo + 1) >>> 0)) : null;
         device.queue.submit([e.finish()]);
+        trackGpuSubmit();
         if (rr) { rr.t_shown = +feelNow().toFixed(3); rr.t_raf = rr.t_shown; rr.shownFromRaf = true; }
         if (feelOn) feelFinishSubmit(capInfo, rr);
         lastQ = q;
         if (q.ready) { q.ready = false; notifySettle({ state: 'ready', pending: 0 }); }
-        if (firstFrame) { firstFrame = false; onFirst(); pcPump(); }
+        if (firstFrame) { firstFrame = false; onFirst(); pcPump(); guessScene(); }
       } else if (feelOn) {
         const rr = feelRafFifo.shift();
         if (rr) { rr.dropped = true; rr.t_shown = +feelNow().toFixed(3); }
       }
       recordPace();
-    } finally { if (!q.hold) freeQ.push(q); shown(); }
+      if (gov && !q.mid) governPace(t, q.playing, q.guestMs);
+      if (q.mid) { cumStats.midShown = (cumStats.midShown || 0) + 1; playTape(); }
+    } finally { retireHead(q); }
   }
-  let rafTimer = 0;
   if (presentMode === 'raf') {
     raf(showQueued);
     // A hidden page has no animation frames: frames older than 250 ms are dropped so the game goes on.
     let lastRaf = performance.now();
-    (function tick() { lastRaf = performance.now(); if (!lost) raf(tick); })();
-    rafTimer = setInterval(() => { if (performance.now() - lastRaf > 250 && shownQ.length) { const qd = shownQ.shift(); if (!qd.hold) freeQ.push(qd); shown(); } }, 100);
+    (function tick() { lastRaf = performance.now(); if (!lost && !stopped) raf(tick); })();
+    rafTimer = setInterval(() => { if (!lost && !stopped && performance.now() - lastRaf > 250 && shownQ.length) { retireHead(shownQ.shift()); } }, 100);
   }
 
   // Software BC1/BC2/BC3 -> RGBA8 decoder, used only when the adapter lacks 'texture-compression-bc' (e.g. iOS Safari).
@@ -1639,17 +2412,251 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   function vramAccountSub(bytes) {
     cumStats.vramLiveBytes -= bytes; cumStats.vramTexLive--;
   }
+  // ---- Universal GPU eliminations + perf-only half-res SSAO ------------------------------------------------
+  // Dynamic shader-fingerprinted SSAO (zero hardcoded D3D9/gpk IDs; works at 720p & 1080p across all chapters):
+  // identity gamma elision, static _RainOrSnow VB/IB compaction, and (perf preset only) half-res SSAO + bilinear AO.
+  const rnGfxPerf = opts.perf === true;
+  const RN_SSAO_TMP = 18849001;
+  let rnGfxSsaoId = 0, rnGfxSsaoScratchId = 0, rnGfxSsaoW = 0, rnGfxSsaoH = 0;
+  function rnGfxInvalidateTexBinds(tid) {
+    const ks = texBinds.get(tid);
+    if (!ks) return;
+    for (const bid of ks) {
+      const be = bindArr[bid];
+      if (!be) continue;
+      be.evicted = true; be.ringVariants = null;
+      rebuildBind(be);
+    }
+  }
+  function rnGfxSsaoEnsureHalf(rtId) {
+    const cur = resA[rtId];
+    if (!cur || !cur.target || !cur.tex) return;
+    const changedId = rnGfxSsaoId !== rtId;
+    rnGfxSsaoId = rtId;
+    if (cur.w >= 1280 && cur.h >= 720) {
+      if (cur.used === ps_.encN || cur === ps_.rt || cur === ps_.ds) flushEnc();
+      const hw = Math.max(1, cur.w >> 1), hh = Math.max(1, cur.h >> 1);
+      cur.tex.destroy(); destroyedTextures++; vramAccountSub(cur.vramBytes);
+      cur.sized?.forEach(d => { d.tex.destroy(); destroyedTextures++; });
+      cur.sized = null;
+      cur.w = hw; cur.h = hh;
+      cur.vramBytes = estTexBytes(cur.w, cur.h, cur.d, cur.layers, cur.levels, cur.bpt, cur.bc);
+      cur.tex = device.createTexture({ size: [cur.w, cur.h, cur.dim === '3d' ? cur.d : cur.layers], mipLevelCount: cur.levels,
+        dimension: cur.dim === '3d' ? '3d' : '2d', format: cur.fmt, usage: cur.usage, viewFormats: cur.viewFormats || [] });
+      createdTextures++; vramAccountAdd(cur.vramBytes);
+      cur.tv0 = cur.tv0s = cur.sv0 = cur.sv1 = cur.sv0c = cur.sv1c = null;
+      cur.views.clear(); cur.blitBinds = null; cur.screenBind = null; cur.gen++;
+      rnGfxSsaoW = hw; rnGfxSsaoH = hh;
+      rnGfxInvalidateTexBinds(rtId);
+    } else {
+      if (!rnGfxSsaoW) { rnGfxSsaoW = cur.w; rnGfxSsaoH = cur.h; }
+      if (changedId) rnGfxInvalidateTexBinds(rtId);
+    }
+  }
+  function rnGfxSsaoEnsureTemp(refRt) {
+    const tw = rnGfxSsaoW || (refRt ? Math.max(1, refRt.w >> 1) : 640);
+    const th = rnGfxSsaoH || (refRt ? Math.max(1, refRt.h >> 1) : 360);
+    const cur = resA[RN_SSAO_TMP];
+    if (!cur || cur.w !== tw || cur.h !== th) {
+      newImage(RN_SSAO_TMP, { w: tw, h: th, gf: refRt ? refRt.gf : 0, target: 1 });
+      rnGfxInvalidateTexBinds(RN_SSAO_TMP);
+    }
+  }
+  function rnGfxSsaoPatchDraw(h, a) {
+    if (!rnGfxPerf) return;
+    const pe = pipeArr[h[a + X_PIPE]];
+    if (!pe) return;
+    if (pe.isSsaoGen) {
+      rnGfxSsaoEnsureHalf(h[a + X_RT]);
+    } else if (pe.isSsaoHBlur) {
+      const scId = h[a + X_RT];
+      if (scId && scId !== RN_SSAO_TMP) rnGfxSsaoScratchId = scId;
+      rnGfxSsaoEnsureTemp(resA[rnGfxSsaoId] || resA[scId]);
+      h[a + X_RT] = RN_SSAO_TMP;
+    } else if (pe.isSsaoVBlur) {
+      rnGfxSsaoEnsureHalf(h[a + X_RT]);
+      rnGfxSsaoEnsureTemp(resA[rnGfxSsaoId]);
+      const be = bindArr[h[a + X_BINDS]];
+      if (be && be.stageWords && rnGfxSsaoScratchId && be._ssaoPatched !== rnGfxSsaoScratchId) {
+        be._ssaoPatched = rnGfxSsaoScratchId;
+        let hit = 0;
+        for (let j = 0; j < be.stageWords.length; j += D_TEXN)
+          if (be.stageWords[j] === rnGfxSsaoScratchId) { be.stageWords[j] = RN_SSAO_TMP; hit = 1; }
+        if (hit) {
+          if (be.tids) be.tids = be.tids.map(x => x === rnGfxSsaoScratchId ? RN_SSAO_TMP : x);
+          if (be.imgs) be.imgs = be.imgs.map(im => im && im.id === rnGfxSsaoScratchId ? resA[RN_SSAO_TMP] : im);
+          be.evicted = true; be.ringVariants = null;
+          rebuildBind(be);
+        }
+      }
+    }
+  }
+  function rnGfxSsaoClearSkip(h, a, i, end) {
+    return rnGfxPerf && rnGfxSsaoScratchId && h[a] === rnGfxSsaoScratchId && (h[a + 2] & 1) && i < end && (h[i] & 255) === GPU_DRAW &&
+      pipeArr[h[i + 1]] && pipeArr[h[i + 1]].isSsaoHBlur;
+  }
+  function rnGfxSsaoSamplerLin(w, t, cmp, unf, st) {
+    return rnGfxPerf && rnGfxSsaoId && w[t + T_ID] === rnGfxSsaoId && st > 0 && !cmp;
+  }
+  // Identity gamma pass (PS17159 when up.pc[0] == (1,1,1)): swap RT contents and drop the draw.
+  function rnGfxIsIdentityGammaDraw(h, f32, a, pe) {
+    if (!pe || !pe.isGamma) return false;
+    const up = h[a + X_UP];
+    if (up === 0xffffffff) return false;
+    const uw = curUniBase >>> 2;
+    const off = pe.useDt ? (uw + (h[uw + (up >>> 2)] << 2)) : (uw + (up >>> 2));
+    return f32[off] === 1.0 && f32[off + 1] === 1.0 && f32[off + 2] === 1.0;
+  }
+  function rnGfxSwapRt(s, d) {
+    if (!s || !d || s === d || s.fmt !== d.fmt || s.w !== d.w || s.h !== d.h || !s.target || !d.target || s.levels !== 1 || d.levels !== 1 || s.layers !== 1 || d.layers !== 1) return false;
+    if (ps_.pass) endPass();
+    const swapF = ['tex', 'tv0', 'tv0s', 'sv0', 'sv1', 'sv0c', 'sv1c', 'views', 'blitBinds', 'screenBind'];
+    for (let k = 0; k < swapF.length; k++) { const f = swapF[k], tmp = s[f]; s[f] = d[f]; d[f] = tmp; }
+    s.gen++; d.gen++;
+    if (lastBlit && (lastBlit.s === s || lastBlit.d === s || lastBlit.s === d || lastBlit.d === d)) lastBlit = null;
+    const seenB = new Set();
+    for (const tid of [s.id, d.id]) {
+      const ks = texBinds.get(tid);
+      if (ks) for (const bid of ks) {
+        if (seenB.has(bid)) continue;
+        seenB.add(bid);
+        const be = bindArr[bid];
+        if (!be || !be.stageWords || !be.rtTids) continue;
+        be.bg = buildBindGroupForLayout(be.stageMask, be.stageWords, be.layoutK, 0, null);
+        if (be.byBgl) { for (const av of be.byBgl.values()) evictBundlesFor(av.uid); be.byBgl.clear(); }
+        be.uid = nextUid++; be.ringVariants = null; if (ps_.curBind === be) ps_.curBind = null;
+      }
+    }
+    return true;
+  }
+  function rnGfxGammaSkip(h, f32, a) {
+    const pe = pipeArr[h[a + X_PIPE]];
+    if (!pe || !pe.isGamma || pe.blend || h[a + X_SRGB] || h[a + X_RTL] || !rnGfxIsIdentityGammaDraw(h, f32, a, pe)) return false;
+    if (pe.scn !== scNo) scDrawn(pe);
+    const be = bindArr[h[a + X_BINDS]];
+    const srcId = be?.rtTids?.[0], dstId = h[a + X_RT];
+    if (!srcId || !dstId || !rnGfxSwapRt(resA[srcId], resA[dstId])) return false;
+    cumStats.gammaElided = (cumStats.gammaElided || 0) + 1;
+    return true;
+  }
+  // Static _RainOrSnow VB/IB compaction: mirror small buffers on CPU, then rebuild the 168 sparse draws once into
+  // one dense vertex + index buffer (87 KiB VB; index span 7,597,872 -> 10,560).
+  const rnGfxCpuMir = new Map();
+  const rnGfxSnow = { vbId: 0, ibId: 0, cVb: null, cIb: null, ranges: new Map(), built: false, totalSpanOrig: 0, totalSpanNew: 0, uniqVerts: 0, remappedDraws: 0 };
+  function rnGfxSnowMirror(id, b, off, u8, blob, boff, n) {
+    if (!opts.perf || rnGfxSnow.built || b.size > (1 << 20)) return;
+    let m = rnGfxCpuMir.get(id);
+    if (!m || m.length < b.size) { m = new Uint8Array(b.size); rnGfxCpuMir.set(id, m); }
+    if (off + n <= m.length && blob + boff + n <= u8.length) m.set(u8.subarray(blob + boff, blob + boff + n), off);
+  }
+  function rnGfxSnowCompact(h, start, end) {
+    if (!opts.perf) return;
+    let snowList = null;
+    for (let _i = start; _i < end;) {
+      const _op = h[_i] & 255, _a = _i + 1;
+      _i = _a + (h[_i] >>> 8);
+      if (_op === GPU_DRAW) {
+        const _pe = pipeArr[h[_a + X_PIPE]];
+        if (_pe && _pe.isSnow && h[_a + X_IFMT] === 1 && h[_a + X_SMASK] === 1) (snowList ||= []).push(_a);
+      }
+    }
+    if (!snowList) return;
+    if (rnGfxSnow.built) {
+      for (const _a of snowList) {
+        const r = rnGfxSnow.ranges.get(h[_a + X_FIRST] + ':' + h[_a + X_COUNT]);
+        if (r && h[_a + X_STREAM] === rnGfxSnow.vbId && h[_a + X_IB] === rnGfxSnow.ibId) {
+          h[_a + X_STREAM] = 999901; h[_a + X_STREAM + 1] = 0;
+          h[_a + X_IB] = 999902; h[_a + X_IOFF] = 0; h[_a + X_FIRST] = r.first; h[_a + X_BASEV] = 0;
+          cumStats.snowDrawsRemapped = (cumStats.snowDrawsRemapped || 0) + 1;
+        }
+      }
+      return;
+    }
+    if (snowList.length < 16) return;
+    const vbId = h[snowList[0] + X_STREAM], ibId = h[snowList[0] + X_IB];
+    const vbBytes = rnGfxCpuMir.get(vbId), ibBytes = rnGfxCpuMir.get(ibId);
+    if (!vbBytes || !ibBytes) return;
+    const vStride = 8;
+    const ibU16 = new Uint16Array(ibBytes.buffer, ibBytes.byteOffset, ibBytes.byteLength >>> 1);
+    const slices = new Map();
+    for (const _a of snowList) {
+      const k = h[_a + X_FIRST] + ':' + h[_a + X_COUNT];
+      if (!slices.has(k)) slices.set(k, [h[_a + X_FIRST], h[_a + X_COUNT]]);
+    }
+    const remap = new Map(), newVerts = [];
+    let newIdxTotal = 0;
+    for (const [k, [first, count]] of slices) newIdxTotal += count;
+    const newIdx = new Uint16Array((newIdxTotal + 1) & ~1);
+    let cur = 0;
+    for (const [k, [first, count]] of slices) {
+      const start = cur;
+      let mn = 0xffff, mx = 0, nmn = 0xffff, nmx = 0;
+      for (let j = 0; j < count; j++) {
+        const oldV = ibU16[first + j];
+        if (oldV < mn) mn = oldV;
+        if (oldV > mx) mx = oldV;
+        let nv = remap.get(oldV);
+        if (nv === undefined) { nv = newVerts.length; remap.set(oldV, nv); newVerts.push(oldV); }
+        if (nv < nmn) nmn = nv;
+        if (nv > nmx) nmx = nv;
+        newIdx[cur++] = nv;
+      }
+      rnGfxSnow.ranges.set(k, { first: start, count, origSpan: mx - mn + 1, newSpan: nmx - nmn + 1 });
+      rnGfxSnow.totalSpanOrig += mx - mn + 1;
+      rnGfxSnow.totalSpanNew += nmx - nmn + 1;
+    }
+    const newVbBytes = new Uint8Array(newVerts.length * vStride);
+    for (let j = 0; j < newVerts.length; j++) {
+      const srcO = newVerts[j] * vStride;
+      if (srcO + vStride <= vbBytes.length) newVbBytes.set(vbBytes.subarray(srcO, srcO + vStride), j * vStride);
+    }
+    rnGfxSnow.vbId = vbId; rnGfxSnow.ibId = ibId; rnGfxSnow.uniqVerts = newVerts.length;
+    const cVb = device.createBuffer({ size: (newVbBytes.byteLength + 15) & ~15, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(cVb, 0, newVbBytes);
+    const cIb = device.createBuffer({ size: (newIdx.byteLength + 15) & ~15, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(cIb, 0, newIdx);
+    rnGfxSnow.cVb = { buf: cVb, size: cVb.size, uid: nextUid++, dyn: 0, used: -1 };
+    rnGfxSnow.cIb = { buf: cIb, size: cIb.size, uid: nextUid++, dyn: 0, used: -1 };
+    bufsA[999901] = rnGfxSnow.cVb;
+    bufsA[999902] = rnGfxSnow.cIb;
+    rnGfxSnow.built = true;
+    rnGfxCpuMir.clear();
+    cumStats.snowCompactBuilt = 1;
+    cumStats.snowUniqVerts = newVerts.length;
+    cumStats.snowSpanOrig = rnGfxSnow.totalSpanOrig;
+    cumStats.snowSpanNew = rnGfxSnow.totalSpanNew;
+    for (const _a of snowList) {
+      const r = rnGfxSnow.ranges.get(h[_a + X_FIRST] + ':' + h[_a + X_COUNT]);
+      if (r && h[_a + X_STREAM] === rnGfxSnow.vbId && h[_a + X_IB] === rnGfxSnow.ibId) {
+        h[_a + X_STREAM] = 999901; h[_a + X_STREAM + 1] = 0;
+        h[_a + X_IB] = 999902; h[_a + X_IOFF] = 0; h[_a + X_FIRST] = r.first; h[_a + X_BASEV] = 0;
+        cumStats.snowDrawsRemapped = (cumStats.snowDrawsRemapped || 0) + 1;
+      }
+    }
+  }
   function newImage(id, o) {
     free(id);
     const f = GF[o.gf] || fail(`format ${o.gf}`);
-    const img = { id, gf: o.gf, fmt: cfmt(f[0]), swz: cfmt(f[0]) !== f[0], bpt: f[1], bc: !!f[2], bcSw: 0, w: o.w, h: o.h, d: o.d || 1, levels: o.levels || 1,
+    ownTexBc.set(id, !!f[2]);
+    const img = { id, gf: o.gf, fmt: cfmt(f[0]), swz: cfmt(f[0]) !== f[0], bpt: f[1], bc: !!f[2], bcSw: 0, astc: false, astcTodo: 0, astcInit: null, etc: false, w: o.w, h: o.h, d: o.d || 1, levels: o.levels || 1,
       layers: o.layers || 1, dim: o.dim || '2d', views: new Map(), sv0: null, sv1: null, sv0c: null, sv1c: null, tv0: null, tv0s: null,
-      used: 0, clear: new Map(), target: !!o.target, tex: null, lazy: false, pinned: false, slices: null, texWrites: 0,
+      used: 0, clear: new Map(), target: !!o.target, tex: null, pending: null,
       lastFrame: frameNo, vramBytes: 0, usage: 0, viewFormats: null, gen: 1, ring: null, stencilLive: false };
     if (!img.fmt) { res.set(id, img); return img; }    // D3DFMT_NULL: no color attachment
     // A BC volume texture also needs 'texture-compression-bc-sliced-3d' (absent on many D3D12/Vulkan/mobile adapters).
-    if (img.bc && (!has('texture-compression-bc') || (img.dim === '3d' && !has('texture-compression-bc-sliced-3d')))) {
-      note(img.dim === '3d' && has('texture-compression-bc') ? 'bcsw3d' : 'bcsw', `${img.dim === '3d' ? 'texture-compression-bc-sliced-3d' : 'texture-compression-bc'} unavailable: decoding BC1/BC2/BC3 to rgba8unorm on CPU`);
+    // BC1 stays compressed as ASTC 4x4 (img.bc stays true: the same 4x4 block rules). Volumes, targets and sizes that are not whole
+    // blocks (BC rounds those up and drops their mips) take the RGBA8 way below.
+    if (useAstc && o.gf === 1 && img.dim === '2d' && !o.target && !(img.w % 4) && !(img.h % 4)) {
+      img.astc = true; img.fmt = 'astc-4x4-unorm'; img.bpt = 16;
+    } else if (etcConv && (o.gf === 2 || o.gf === 3) && img.dim === '2d' && !o.target && !(img.w % 4) && !(img.h % 4)) {
+      img.etc = true; img.fmt = 'etc2-rgba8unorm'; img.bpt = 16;
+      const se = cumStats.etc2 || (cumStats.etc2 = { n: 0, bytes: 0, rgba: 0, uploads: 0, upBytes: 0, ms: 0 });
+      se.n++; se.bytes += estTexBytes(img.w, img.h, 1, img.layers, img.levels, 16, true); se.rgba += estTexBytes(img.w, img.h, 1, img.layers, img.levels, 4, false);
+      note('etc2', 'texture-compression-bc unavailable: BC2/BC3 become ETC2-RGBA8 via GPU compute');
+    } else if (img.bc && (img.w < 4 || img.h < 4 || !has('texture-compression-bc') || (img.dim === '3d' && !has('texture-compression-bc-sliced-3d')))) {
+      // A base level under 4x4 is never created compressed (PlayCanvas 2.17: black screen / crash on iOS Safari): exact size, decoded.
+      if (img.w < 4 || img.h < 4) note('bcsmall', 'BC texture under 4x4: decoded to rgba8unorm on CPU');
+      else note(img.dim === '3d' && has('texture-compression-bc') ? 'bcsw3d' : 'bcsw', `${img.dim === '3d' ? 'texture-compression-bc-sliced-3d' : 'texture-compression-bc'} unavailable: decoding BC1/BC2/BC3 to rgba8unorm on CPU`);
       img.bcSw = o.gf; img.fmt = 'rgba8unorm'; img.bpt = 4; img.bc = false;
       const st = cumStats.bcSw || (cumStats.bcSw = {});
       const sg = st['gf' + o.gf] || (st['gf' + o.gf] = { n: 0, rgba: 0, bc: 0 });
@@ -1661,24 +2668,46 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     if (!depth) usage |= GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
     if (img.bc && (img.w % 4 || img.h % 4)) { note('bcsize', 'BC texture size not a multiple of 4: rounded up'); img.w = img.w + 3 & ~3; img.h = img.h + 3 & ~3; }
     // Safari 26/WebKit rejects compressed textures with mip levels smaller than 4x4 (2x2, 1x1) or non-block-aligned mips.
-    if (img.bc && img.levels > 1) {
+    if (IS_WEBKIT && img.bc && img.levels > 1) {
       let maxL = 1;
       while (maxL < img.levels && (img.w >> maxL) >= 4 && (img.h >> maxL) >= 4 &&
              ((img.w >> maxL) & 3) === 0 && ((img.h >> maxL) & 3) === 0) maxL++;
       img.levels = maxL;
+    }
+    if (img.astc) {
+      img.astcInit = new Uint8Array(img.levels * img.layers); img.astcTodo = img.astcInit.length;
+      const sa = cumStats.astc || (cumStats.astc = { n: 0, bytes: 0, rgba: 0, uploads: 0, upBytes: 0, ms: 0, fills: 0 });
+      sa.n++; sa.bytes += estTexBytes(img.w, img.h, 1, img.layers, img.levels, 16, true); sa.rgba += estTexBytes(img.w, img.h, 1, img.layers, img.levels, 4, false);
     }
     if (o.target && img.dim !== '3d') usage |= GPUTextureUsage.RENDER_ATTACHMENT;
     if (depth) usage |= GPUTextureUsage.RENDER_ATTACHMENT;
     const viewFormats = SRGB[img.fmt] ? [SRGB[img.fmt]] : [];
     img.depth = depth; img.usage = usage; img.viewFormats = viewFormats;
     img.vramBytes = estTexBytes(img.w, img.h, img.d, img.layers, img.levels, img.bpt, img.bc);
+    // On adapters without BC, keep the smaller source blocks until a consumer exists.
+    // Bind definitions precede draws. Once a view can escape, the texture stays resident.
+    if (opts.lazyTex !== false && (img.bcSw || img.astc) && !depth && !img.target && img.dim === '2d') {
+      img.pending = new Map();
+      cumStats.lazyCreated++;
+    } else allocateTexture(img);
+    res.set(id, img);
+    return img;
+  }
+  function allocateTexture(img) {
     img.tex = device.createTexture({ size: [img.w, img.h, img.dim === '3d' ? img.d : img.layers], mipLevelCount: img.levels,
-      dimension: img.dim === '3d' ? '3d' : '2d', format: img.fmt, usage, viewFormats,
+      dimension: img.dim === '3d' ? '3d' : '2d', format: img.fmt, usage: img.usage, viewFormats: img.viewFormats,
       ...(compat && img.layers === 6 ? { textureBindingViewDimension: 'cube' } : {}) });
     createdTextures++;
     vramAccountAdd(img.vramBytes);
-    res.set(id, img);
-    return img;
+  }
+  function finishPending(img, upload) {
+    if (upload) { allocateTexture(img); cumStats.lazyMaterialized++; }
+    const pending = img.pending;
+    img.pending = null;
+    for (const u of pending.values()) {
+      cumStats.lazyStagedBytes -= u.bytes.length;
+      if (upload) uploadTexBytes(img, u.level, u.layer, 0, 0, u.w, u.th, 1, u.bpr, u.bytes, 0, u.bytes.length);
+    }
   }
   // Virtual depth ring for Shadow-Cascade Pass Coalescing: slot K-1 always uses img's own original texture so S holds final cascade.
   function getDepthRingSlot(img, slotIdx) {
@@ -1696,27 +2725,47 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     }
     return s;
   }
-  function buildBindGroupFromWords(rw, subTid, subView) {
-    const k = [rw[1], rw[2], rw[3], rw[4], has('float32-filterable') ? 0 : rw[5]];
-    const [mask, cube, vol, cmp, unf] = k, base = 6 - D_TEX;
+  // Build a Group-1 GPUBindGroup projecting a D3D9 stage-binding set (stageMask, stageWords) onto any pipeline's
+  // canonical layoutK = [mask, cube, vol, cmp, unf]. Because the pipeline's own layoutK/bgl drives every binding entry,
+  // a bind-group layout mismatch with the drawing pipeline cannot be expressed.
+  function buildBindGroupForLayout(stageMask, stageWords, layoutK, subTid, subView) {
+    const k = canonTexKey(layoutK);
+    const [mask, cube, vol, cmp, unf] = k;
     const entries = [];
-    for (let s = 0; s < GPU_STAGES; s++) if (mask >> s & 1) {
-      const t = base + D_TEX + D_TEXN * s, tid = rw[t + T_ID], img = resA[tid];
+    let sOff = 0;
+    for (let s = 0; s < GPU_STAGES; s++) {
+      const hasSt = (stageMask >> s) & 1;
+      const stBase = sOff;
+      if (hasSt) sOff += D_TEXN;
+      if (!(mask >> s & 1)) continue;
       const c = cmp >> s & 1, u = unf >> s & 1, isCube = cube >> s & 1, isVol = vol >> s & 1;
-      let view;
-      if (subTid && tid === subTid && subView) view = subView;
-      else if (c) view = img && img.depth ? sampleView(img, 0, 0) : dummy.depth;
-      else if (img && img.tex && !img.depth && (isCube ? img.layers === 6 : isVol ? img.dim === '3d' : img.dim === '2d' && img.layers === 1))
-        view = sampleView(img, rw[t + T_SRGB], isCube);
-      else view = u ? dummy.u2d : isCube ? dummy.cube : isVol ? dummy['3d'] : dummy['2d'];
-      entries.push({ binding: 2 * s, resource: sampler(rw, t, c, u) });
-      entries.push({ binding: 2 * s + 1, resource: view });
+      if (hasSt) {
+        const tid = stageWords[stBase + T_ID], img = resA[tid];
+        let view;
+        if (subTid && tid === subTid && subView) view = subView;
+        else if (c) view = img && img.depth ? sampleView(img, 0, 0) : dummy.depth;
+        else if (img && img.tex && !img.depth && (isCube ? img.layers === 6 : isVol ? img.dim === '3d' : img.dim === '2d' && img.layers === 1))
+          view = sampleView(img, stageWords[stBase + T_SRGB], isCube);
+        else {
+          if (img && img.depth) note('depthread', 'a depth texture sampled without a compare (INTZ-style) is bound as black');
+          view = u ? (isCube ? dummy.ucube : isVol ? dummy.u3d : dummy.u2d) : (isCube ? dummy.cube : isVol ? dummy['3d'] : dummy['2d']);
+        }
+        entries.push({ binding: 2 * s, resource: sampler(stageWords, stBase, c, u, s) });
+        entries.push({ binding: 2 * s + 1, resource: view });
+      } else {
+        entries.push({ binding: 2 * s, resource: c ? dummyCmpSampler : dummySampler });
+        entries.push({ binding: 2 * s + 1, resource: c ? dummy.depth : u ? (isCube ? dummy.ucube : isVol ? dummy.u3d : dummy.u2d) : (isCube ? dummy.cube : isVol ? dummy['3d'] : dummy['2d']) });
+      }
     }
     return device.createBindGroup({ layout: texBgl(k), entries });
   }
   function rebuildBind(be) {
-    if (!be || !be.evicted || !be.rawWords) return;
-    be.bg = buildBindGroupFromWords(be.rawWords, 0, null);
+    if (!be || !be.evicted) return;
+    be.bg = buildBindGroupForLayout(be.stageMask, be.stageWords, be.layoutK, be.subTid || 0, be.subView || null);
+    if (be.byBgl) {
+      for (const av of be.byBgl.values()) evictBundlesFor(av.uid);
+      be.byBgl.clear();
+    }
     be.evicted = false;
     be.uid = nextUid++;
     be.mark = -1;
@@ -1724,19 +2773,46 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     cumStats.vramBindRebuilds++;
   }
   function getBindRingVariant(be, sId, slotObj) {
-    if (!be || !be.rawWords) return be;
+    if (!be || !be.stageWords) return be;
     if (be.evicted) rebuildBind(be);
     if (!be.ringVariants) be.ringVariants = new Map();
     let v = be.ringVariants.get(slotObj.tex);
     if (!v) {
-      v = { bg: buildBindGroupFromWords(be.rawWords, sId, slotObj.sv0), imgs: be.imgs, tids: be.tids,
-        rtTids: be.rtTids, mark: -1, uid: nextUid++, evicted: false, rawWords: null };
+      v = { bg: buildBindGroupForLayout(be.stageMask, be.stageWords, be.layoutK, sId, slotObj.sv0), bgl: be.bgl, layoutK: be.layoutK,
+        imgs: be.imgs, tids: be.tids, rtTids: be.rtTids, mark: -1, uid: nextUid++, evicted: false,
+        stageMask: be.stageMask, stageWords: be.stageWords, subTid: sId, subView: slotObj.sv0, byBgl: null, ringVariants: null };
       be.ringVariants.set(slotObj.tex, v);
     }
     return v;
   }
+  // Project a D3D9 bind set onto the drawing pipeline's own Group-1 layout.
+  // Common case (be.bgl === pe.bgl): single pointer compare, zero allocations.
+  function bindForPipe(be, pe) {
+    if (!pe.bgl || be.bgl === pe.bgl) return be;
+    let v = be.byBgl?.get(pe.bgl);
+    if (!v) {
+      v = { bg: buildBindGroupForLayout(be.stageMask, be.stageWords, pe.layoutK, be.subTid || 0, be.subView || null),
+        bgl: pe.bgl, layoutK: pe.layoutK, imgs: be.imgs, tids: be.tids, rtTids: be.rtTids,
+        mark: -1, uid: nextUid++, evicted: false, stageMask: be.stageMask, stageWords: be.stageWords,
+        subTid: be.subTid || 0, subView: be.subView || null, byBgl: null, ringVariants: null };
+      (be.byBgl ||= new Map()).set(pe.bgl, v);
+      cumStats.bindAdapted = (cumStats.bindAdapted || 0) + 1;
+    }
+    return v;
+  }
+  // WebGPU clears a texture to zero bytes: opaque black in BC1, but a reserved block (magenta) in ASTC. So a level that is sampled,
+  // or written in part, before its first whole upload gets BC1's zero block first.
+  function astcBlack(img, level, layer) {
+    const i = level * img.layers + layer; if (img.astcInit[i]) return;
+    img.astcInit[i] = 1; img.astcTodo--; cumStats.astc.fills++;
+    const w = lvlW(img, level), h = lvlH(img, level);
+    device.queue.writeTexture({ texture: img.tex, mipLevel: level, origin: [0, 0, layer] }, ASTC.fromBc1(new Uint8Array(w * h / 2), 0, w * 2, w, h),
+      { bytesPerRow: w * 4, rowsPerImage: h / 4 }, [w, h, 1]);
+  }
+  function astcReady(img) { for (let l = 0; l < img.levels; l++) for (let k = 0; k < img.layers; k++) astcBlack(img, l, k); }
   // Sampled view (all levels): srgb variant on request; depth-only aspect for depth textures.
   function sampleView(img, srgb, cube) {
+    if (img.astcTodo) astcReady(img);
     if (cube) {
       if (srgb) return img.sv1c || (img.sv1c = img.tex.createView({ dimension: 'cube', aspect: img.depth ? 'depth-only' : 'all',
         format: img.depth ? undefined : SRGB[img.fmt] || img.fmt }));
@@ -1750,6 +2826,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   }
   // Attachment view of one level/face: level | face << 8 (host/d3d9.c img_lvl).
   function targetView(img, lvl, srgb) {
+    if (img.astcTodo) astcReady(img);
     if (lvl === 0) {
       if (srgb) return img.tv0s || (img.tv0s = img.tex.createView({ dimension: '2d', baseMipLevel: 0, mipLevelCount: 1,
         baseArrayLayer: 0, arrayLayerCount: 1, format: SRGB[img.fmt] || img.fmt }));
@@ -1768,14 +2845,29 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   let nextUid = 1;
   const ubuf_ = (binding, minBindingSize) => ({ binding, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
     buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize } });
-  const drawBgl = device.createBindGroupLayout({ entries: [ubuf_(0, GPU_VC_BYTES), ubuf_(1, GPU_PC_BYTES), ubuf_(2, GPU_UM_BYTES)] });
+  const drawEntries = [ubuf_(0, GPU_VC_BYTES), ubuf_(1, GPU_PC_BYTES), ubuf_(2, GPU_UM_BYTES)];
+  const drawBgl = device.createBindGroupLayout({ entries: drawEntries });
   const dtBgl = useBundle ? device.createBindGroupLayout({ entries: [
     { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
     { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'read-only-storage' } },
   ] }) : null;
   const texBgls = new Map(), layouts = new Map(), dtLayouts = new Map();
+  // Collapse sparse stage masks into canonical full-16-stage layouts keyed only by [cube, vol, cmp, unf]:
+  // cuts GPUPipelineLayout / D3D12 RootSignature count ~4.8x (164 -> 34 on pipe_seed.json) with zero shader changes.
+  const canonicalTexBgl = (device.limits?.maxSamplersPerShaderStage ?? 16) >= GPU_STAGES &&
+    (device.limits?.maxSampledTexturesPerShaderStage ?? 16) >= GPU_STAGES;
+  // One key per distinct set of entries, so one GPUBindGroupLayout object per set: a draw compares its pipeline's with its bind
+  // group's by identity (see draw()).
+  const NOTEX = [0, 0, 0, 0, 0];
+  const canonTexKey = k => {
+    const m = k[0];
+    if (!m) return NOTEX;
+    const cmp = k[3] & m;
+    return [canonicalTexBgl ? 0xffff : m, k[1] & m & ~cmp, k[2] & m & ~cmp, cmp, k[4] & m & ~cmp];
+  };
   // Stage kinds: mask (sampled), cube, vol, cmp (depth compare), unf (unfilterable float).
   function texBgl(k) {
+    k = canonTexKey(k);
     const key = k.join(',');
     let l = texBgls.get(key);
     if (!l) {
@@ -1784,25 +2876,33 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         const c = cmp >> s & 1, u = unf >> s & 1;
         entries.push({ binding: 2 * s, visibility: GPUShaderStage.FRAGMENT, sampler: { type: c ? 'comparison' : u ? 'non-filtering' : 'filtering' } });
         entries.push({ binding: 2 * s + 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: c ? 'depth' : u ? 'unfilterable-float' : 'float',
-          viewDimension: cube >> s & 1 ? 'cube' : vol >> s & 1 ? '3d' : '2d' } });
+          viewDimension: c ? '2d' : (cube >> s & 1 ? 'cube' : vol >> s & 1 ? '3d' : '2d') } });
       }
       texBgls.set(key, l = device.createBindGroupLayout({ entries }));
+      if (IS_WEBKIT) pipeText.set(l, entries);
     }
     return l;
   }
   function drawLayout(k) {
+    k = canonTexKey(k);
     const key = k.join(',');
     let l = layouts.get(key);
-    if (!l) layouts.set(key, l = device.createPipelineLayout({ bindGroupLayouts: [drawBgl, texBgl(k)] }));
+    if (!l) {
+      layouts.set(key, l = device.createPipelineLayout({ bindGroupLayouts: [drawBgl, texBgl(k)] }));
+      if (IS_WEBKIT) pipeText.set(l, [drawEntries, pipeText.get(texBgl(k))]);
+    }
     return l;
   }
   function drawLayoutDt(k) {
+    k = canonTexKey(k);
     const key = k.join(',');
     let l = dtLayouts.get(key);
     if (!l) dtLayouts.set(key, l = device.createPipelineLayout({ bindGroupLayouts: [dtBgl, texBgl(k)] }));
     return l;
   }
   // Unbound stage: opaque black (Wine's choice); depth: 1.0 (lit).
+  const dummySampler = device.createSampler({ magFilter: 'nearest', minFilter: 'nearest', mipmapFilter: 'nearest' });
+  const dummyCmpSampler = device.createSampler({ compare: 'less-equal', magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'nearest' });
   const mkDummy = (dim, layers, fmt, data) => {
     const t = device.createTexture({ size: [1, 1, layers], dimension: dim === '3d' ? '3d' : '2d', format: fmt,
       ...(compat && layers === 6 ? { textureBindingViewDimension: 'cube' } : {}),
@@ -1811,11 +2911,14 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     return t;
   };
   const black = new Uint8Array([0, 0, 0, 255]);
+  const fzero = new Float32Array([0]);
   const dummy = {
     '2d': mkDummy('2d', 1, 'rgba8unorm', black).createView(),
     cube: mkDummy('2d', 6, 'rgba8unorm', black).createView({ dimension: 'cube' }),
     '3d': mkDummy('3d', 1, 'rgba8unorm', black).createView({ dimension: '3d' }),
-    u2d: mkDummy('2d', 1, 'r32float', new Float32Array([0])).createView(),
+    u2d: mkDummy('2d', 1, 'r32float', fzero).createView(),
+    ucube: mkDummy('2d', 6, 'r32float', fzero).createView({ dimension: 'cube' }),
+    u3d: mkDummy('3d', 1, 'r32float', fzero).createView({ dimension: '3d' }),
   };
   {
     const dt = mkDummy('2d', 1, 'depth24plus-stencil8', null), e = device.createCommandEncoder();
@@ -1824,8 +2927,9 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     dummy.depth = dt.createView({ aspect: 'depth-only' });
   }
   const samplers = new Map();
-  function sampler(w, t, cmp, unf) {
-    const key = [w[t + T_AU], w[t + T_AV], w[t + T_AW], w[t + T_MAG], w[t + T_MIN], w[t + T_MIP], w[t + T_ANISO], w[t + T_MAXLEVEL], cmp, unf].join(',');
+  function sampler(w, t, cmp, unf, st) {
+    const linAO = rnGfxSsaoSamplerLin(w, t, cmp, unf, st);
+    const key = (linAO ? 'L:' : '') + [w[t + T_AU], w[t + T_AV], w[t + T_AW], w[t + T_MAG], w[t + T_MIN], w[t + T_MIP], w[t + T_ANISO], w[t + T_MAXLEVEL], cmp, unf].join(',');
     let s = samplers.get(key);
     if (s) return s;
     const filt = f => (f >= 2 && !unf) ? 'linear' : 'nearest', mip = w[t + T_MIP], min = w[t + T_MIN], mag = w[t + T_MAG];
@@ -1842,6 +2946,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       d.maxAnisotropy = afForce;     // trilinear mipmapped stage: anisotropic footprint at the same filters (?af=0: off)
     }
     if (w[t + T_LODBIAS]) note('lodbias', 'D3DSAMP_MIPMAPLODBIAS ignored (WebGPU samplers have no LOD bias)');
+    if (linAO) { d.magFilter = 'linear'; d.minFilter = 'linear'; d.maxAnisotropy = undefined; }
     samplers.set(key, s = device.createSampler(d));
     return s;
   }
@@ -1852,8 +2957,15 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     const old = bindArr[id];
     if (!old) return;
     evictBundlesFor(old.uid);
+    if (old.byBgl) {
+      for (const av of old.byBgl.values()) evictBundlesFor(av.uid);
+      old.byBgl.clear();
+    }
     if (old.ringVariants) {
-      for (const rv of old.ringVariants.values()) evictBundlesFor(rv.uid);
+      for (const rv of old.ringVariants.values()) {
+        evictBundlesFor(rv.uid);
+        if (rv.byBgl) { for (const av of rv.byBgl.values()) evictBundlesFor(av.uid); rv.byBgl.clear(); }
+      }
       old.ringVariants.clear();
     }
     bindArr[id] = undefined;
@@ -1870,28 +2982,24 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   }
   function makeBinds(id, h, a) {
     unbind(id);
-    const k = [h[a + 1], h[a + 2], h[a + 3], h[a + 4], has('float32-filterable') ? 0 : h[a + 5]];
-    const [mask, cube, vol, cmp, unf] = k, w = h, base = a + 6 - D_TEX;   // stage s words at base + D_TEX + D_TEXN * s
-    const entries = [], imgs = [], tids = [], rtTids = [];
-    let hasDepth = false;
+    const mask = h[a + 1];
+    const layoutK = canonTexKey([mask, h[a + 2], h[a + 3], h[a + 4], has('float32-filterable') ? 0 : h[a + 5]]);
+    const base = a + 6;
+    const imgs = [], tids = [], rtTids = [];
+    let nSt = 0;
+    for (let m = mask; m; m &= m - 1) nSt++;
+    const stageWords = nSt ? new Uint32Array(nSt * D_TEXN) : null;
+    let sOff = 0;
     for (let s = 0; s < GPU_STAGES; s++) if (mask >> s & 1) {
-      const t = base + D_TEX + D_TEXN * s, tid = w[t + T_ID], img = resA[tid];
-      const c = cmp >> s & 1, u = unf >> s & 1, isCube = cube >> s & 1, isVol = vol >> s & 1;
-      let view;
-      if (c) { hasDepth = true; view = img && img.depth ? sampleView(img, 0, 0) : dummy.depth; }
-      else if (img && img.tex && !img.depth && (isCube ? img.layers === 6 : isVol ? img.dim === '3d' : img.dim === '2d' && img.layers === 1))
-        view = sampleView(img, w[t + T_SRGB], isCube);
-      else {
-        if (img && img.depth) note('depthread', 'a depth texture sampled without a compare (INTZ-style) is bound as black');
-        view = u ? dummy.u2d : isCube ? dummy.cube : isVol ? dummy['3d'] : dummy['2d'];
-      }
-      entries.push({ binding: 2 * s, resource: sampler(w, t, c, u) });
-      entries.push({ binding: 2 * s + 1, resource: view });
+      const t = base + D_TEXN * s;
+      for (let j = 0; j < D_TEXN; j++) stageWords[sOff + j] = h[t + j];
+      sOff += D_TEXN;
+      const tid = h[t + T_ID], img = resA[tid];
       if (tid) {
         if (img) {
+          if (img.pending) finishPending(img, true);
           imgs.push(img);
           if (img.target || img.depth) rtTids.push(tid);
-          if (img.depth) hasDepth = true;
         }
         tids.push(tid);
         let ks = texBinds.get(tid);
@@ -1899,10 +3007,10 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         ks.add(id);
       }
     }
-    const keepRaw = hasDepth || rtTids.length > 0;
-    bindArr[id] = { bg: device.createBindGroup({ layout: texBgl(k), entries }), imgs, tids,
+    const bgl = texBgl(layoutK);
+    bindArr[id] = { bg: buildBindGroupForLayout(mask, stageWords, layoutK, 0, null), bgl, layoutK, imgs, tids,
       rtTids: rtTids.length ? rtTids : null, mark: -1, uid: nextUid++, evicted: false,
-      rawWords: keepRaw ? h.slice(a, a + 6 + GPU_STAGES * D_TEXN) : null, ringVariants: null };
+      stageMask: mask, stageWords, subTid: 0, subView: null, byBgl: null, ringVariants: null };
     liveBinds++;
   }
   function dropBinds(id) {             // an image went away: bind groups that sample it are gone too
@@ -1939,7 +3047,14 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   // (~10.4% of Mafia II's 11,138-shader corpus are byte-identical WGSL), shared VS retype variants, and boot pre-warming.
   const fnv = (str, h = 0x811c9dc5) => { for (let i = 0; i < str.length; i++) h = Math.imul(h ^ str.charCodeAt(i), 0x01000193); return h >>> 0; };
   const objHash = str => fnv(str).toString(36) + '.' + fnv(str, 0x9e3779b9).toString(36) + '.' + str.length.toString(36);
-  const shaderHash = (isPs, inputs, code) => objHash((isPs ? 'p' : 'v') + inputs.join(',') + '|' + code);   // after compatSrgb
+  const shaderHash = (isPs, inputs, code) => objHash((isPs ? 'p' : 'v') + inputs.join(',') + '|' + code);   // after shaderText
+  // The WGSL this device runs. The seed and the game's shaders both go through it, so their hashes match.
+  const shaderText = (code, isPs) => {
+    if (!useBundle) code = compactUniforms(code, isPs);
+    if (compat) code = compatSrgb(code, isPs);
+    if (isPs) { code = rnGfxAaBranch(code); code = rnGfxFoldRsqRcp(code); }
+    return isPs && opts.toyotaShadows ? collapseShadowPcf4(code) : code;
+  };
   const pk = { present: 0, draws: 0, passes: 0, clears: 0, pipes: 0, shaders: 0, modHits: 0, modMisses: 0, reads: 0, skipped: 0, ms: 0, upms: 0, prehits: 0, inFlightHits: 0, packetAsync: 0, syncFallbacks: 0, prewarm: 0, pipewait: 0, parked: 0, lateSkip: 0, gate: 0,
     bundleHits: 0, bundleMisses: 0, bundleBuilds: 0, bundleFirstSeen: 0, bundleDraws: 0, directDraws: 0, execBundles: 0 };
   // A live GPUShaderModule costs ~100x its WGSL length in V8 external memory in Chrome (Air M5, Chrome 158: 100 modules of
@@ -1955,15 +3070,30 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   // found atrocious in the first seconds of a chapter (2026-12-17 diag); every evicted module is recompiled in the GPU process.
   let modBytes = 0, modSweepAt = 0;
   // Per-module idle expiry: keeps the full 2 MB burst cache during chapter-entry storms while freeing Tint IR
-  // (~1 MB/module in Chrome's GPU process) for modules untouched for 15 s, even while driving (-375 MB GPU RAM).
+  // (~1 MB/module in Chrome's GPU process) for modules untouched for 4 s, even while driving (-375 MB GPU RAM).
+  // Skip on WebKit: it kept each module's WGSL AST (~150-215 KB) after wrapper GC, so evict + rebuild can grow memory.
+  // Dropping the reference is not enough: the module lives in the GPU process until this worker's garbage collector frees its small
+  // wrapper, which it may not do for minutes. Short-lived ImageData counts as memory outside the heap and makes it collect now.
+  let oilpanDirty = 0;
+  function oilpanSweep(force = false) {
+    if (IS_WEBKIT || typeof ImageData !== 'function') return;
+    if (!force && oilpanDirty < 40) return;
+    oilpanDirty = 0;
+    const t0 = performance.now();
+    try { for (let k = 0; k < 14; k++) { let d = new ImageData(2048, 2048); d = null; } } catch {}
+    const ms = performance.now() - t0;
+    cumStats.gcSweeps = (cumStats.gcSweeps || 0) + 1; cumStats.gcSweepMaxMs = Math.max(cumStats.gcSweepMaxMs || 0, ms);
+  }
   function sweepModCache(now) {
     if (IS_WEBKIT || now - modSweepAt < 2000) return;
     modSweepAt = now;
-    const cut = now - 15000;
+    const cut = now - 4000;
+    let dropped = 0;
     for (const [k, v] of modCache) {
       if (v.t > cut) break;
-      modCache.delete(k); modBytes -= v.n;
+      modCache.delete(k); modBytes -= v.n; dropped++;
     }
+    if (dropped > 0) { oilpanDirty += dropped; if (dropped >= 10 || oilpanDirty >= 24) oilpanSweep(true); }
   }
   const cumStats = { modHits: 0, modMisses: 0, bootPrewarm: 0, stagePrewarm: 0, prehits: 0, inFlightHits: 0, packetAsync: 0, syncFallbacks: 0, skipped: 0,
     bundleHits: 0, bundleMisses: 0, bundleBuilds: 0, bundleFirstSeen: 0, bundleDraws: 0, directDraws: 0, execBundles: 0,
@@ -1981,6 +3111,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     ddFsAdmit: 0, ddFsEvicted: 0, bundleEvictLru: 0,
     // Native 1080p optimization telemetry:
     voFieldsOrig: 0, voFieldsKept: 0, voClipStripped: 0, voCompactMods: 0,
+    lazyCreated: 0, lazyMaterialized: 0, lazyStagedBytes: 0,
     vramLiveBytes: 0, vramPeakBytes: 0, vramTexLive: 0, vramTexPeak: 0,
     blitsElided: 0, shadowCoalesceGroups: 0, shadowPassesSaved: 0 };
   const scopeLost = () => {};          // popErrorScope rejects only when the device is gone; device.lost reports that once
@@ -1990,8 +3121,10 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     pk.modMisses++; cumStats.modMisses++;
     device.pushErrorScope('validation');
     const m = device.createShaderModule({ code });
-    device.popErrorScope().then(e => { if (e) report(`gpu.js: shader module ${h}: ${e.message}`); }, scopeLost);
+    if (IS_WEBKIT) pipeText.set(m, code);
+    device.popErrorScope().then(e => { if (e && !lost) report(`gpu.js: shader module ${h}: ${e.message}`); }, scopeLost);
     modCache.set(h, { m, n: code.length, t: performance.now() });
+    if (!IS_WEBKIT && cumStats.modMisses % 80 === 0) { oilpanDirty += 24; }
     modBytes += code.length;
     for (const [k, v] of modCache) {
       if (modBytes <= MOD_BUDGET || v.m === m) break;
@@ -2080,12 +3213,11 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const GATE_MS = 1000;                                  // the longest a world entry holds the loading picture
   let gating = false, gateArmed = true, gateStartMs = 0, lastFrameDraws = 0; // current present is held until a clean frame is ready
   const notifySettle = msg => { try { opts.onSettle?.(msg); } catch (e) { report('gpu.js: onSettle: ' + (e?.message || e)); } };
-  // The pipeline a GPU_PIPE record describes (h[a] = id, ...): {desc, order, sten, blend}, null if an object is missing.
+  // The pipeline a GPU_PIPE record describes (h[a] = id, ...): {desc, bgl, layoutK, order, ...}, null if an object is missing.
   const getLiveSh = id => shaders.get(id), getLiveDl = id => decls.get(id);
-  function descOfWith(h, a, getSh, getDl) {
-    const rtgf = h[a + 1], dsgf = h[a + 2], f32m = h[a + 3], w = h, wa = a + 4;
-    const vs = getSh(w[wa + D_VS]), ps = getSh(w[wa + D_PS]), decl = getDl(w[wa + D_DECL]);
+  function descOfObjs(h, a, vs, ps, decl) {
     if (!vs || !ps || !decl) return null;
+    const rtgf = h[a + 1], dsgf = h[a + 2], f32m = h[a + 3], w = h, wa = a + 4;
     const k = [ps.texMask, ps.cubeMask, ps.volMask, ps.cmpMask, has('float32-filterable') ? 0 : f32m];
     const vstate = vertexState(w, wa, vs, decl);
     let instanced = vstate.buffers.some(b => b.stepMode === 'instance');
@@ -2120,7 +3252,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     const posOnly = isDepthOnly || isEmptyColor;
     const uDiscard = posOnly ? psem.uniformDiscard : null;
     const emptyBinds = posOnly;
-    const layoutK = emptyBinds ? [0, 0, 0, 0, 0] : k;
+    const layoutK = canonTexKey(emptyBinds ? NOTEX : k);
     const fragDesc = isDepthOnly ? undefined
       : isEmptyColor ? { module: getEmptyPsMod(), entryPoint: 'main', targets: color }
       : { module: psModule(ps, useDt), entryPoint: 'main', targets: color };
@@ -2134,20 +3266,108 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     const fullOpaque = !w[wa + D_BLEND] && cwrite === 15 && !psem.hasDiscard && !w[wa + D_ZEN] && !w[wa + D_STEN] && !psem.hasFragDepth && topoId === 4 && !instanced;
     const v0Stride = vstate.buffers.length ? vstate.buffers[0].arrayStride : 0;
     const v0Attr = vstate.buffers.length ? vstate.buffers[0].attributes.find(x => x.shaderLocation === 0) : null;
-    return { desc, order: vstate.order, sten: !!(ds && w[wa + D_STEN]), blend: !!w[wa + D_BLEND], instanced, useDt, uDiscard, emptyBinds,
+    return { desc, bgl: texBgl(layoutK), layoutK, order: vstate.order, sten: !!(ds && w[wa + D_STEN]), blend: !!w[wa + D_BLEND], instanced, useDt, uDiscard, emptyBinds, isSnow: !!ps?.isSnow, isGamma: !!ps?.isGamma, isSsaoGen: !!ps?.isSsaoGen, isSsaoHBlur: !!ps?.isSsaoHBlur, isSsaoVBlur: !!ps?.isSsaoVBlur,
       usesDs, hasDs: !!ds, cwrite, fullOpaque, vsNdc: !!vs.ndcQuad, vsQuad2d: !!vs.quad2d, v0Stride, v0Off: v0Attr ? v0Attr.offset : -1, v0Fmt: v0Attr ? v0Attr.format : '' };
   }
-  const pipeMeta = d => ({ order: d.order, sten: d.sten, blend: d.blend, instanced: d.instanced, useDt: d.useDt, uDiscard: d.uDiscard || null, emptyBinds: !!d.emptyBinds,
+  const descOfWith = (h, a, getSh, getDl) => descOfObjs(h, a, getSh(h[a + 4 + D_VS]), getSh(h[a + 4 + D_PS]), getDl(h[a + 4 + D_DECL]));
+  const pipeMeta = d => ({ bgl: d.bgl, layoutK: d.layoutK, order: d.order, sten: d.sten, blend: d.blend, instanced: d.instanced, useDt: d.useDt, uDiscard: d.uDiscard || null, emptyBinds: !!d.emptyBinds, isSnow: !!d.isSnow, isGamma: !!d.isGamma, isSsaoGen: !!d.isSsaoGen, isSsaoHBlur: !!d.isSsaoHBlur, isSsaoVBlur: !!d.isSsaoVBlur,
     usesDs: !!d.usesDs, hasDs: !!d.hasDs, cwrite: d.cwrite, fullOpaque: !!d.fullOpaque, vsNdc: !!d.vsNdc, vsQuad2d: !!d.vsQuad2d, v0Stride: d.v0Stride || 0, v0Off: d.v0Off ?? -1, v0Fmt: d.v0Fmt || '' });
   const descOf = (h, a) => descOfWith(h, a, getLiveSh, getLiveDl);
-  // Per bound slot: arrayStride of instance-stepped streams, 0 for per-vertex ones (draw-time instance clamp).
-  const instStrides = (w, wa, order) => order.map(s => w[wa + D_STREAM + 4 * s + S_STEP] ? w[wa + D_STREAM + 4 * s + S_STRIDE] : 0);
+  // Per bound slot: arrayStride of instance-stepped streams, minus the stride of per-vertex ones (draw-time range clamps).
+  const instStrides = (w, wa, order) => order.map(s => w[wa + D_STREAM + 4 * s + S_STEP] ? w[wa + D_STREAM + 4 * s + S_STRIDE] : -w[wa + D_STREAM + 4 * s + S_STRIDE]);
+  function applyPipeMeta(pe, m, h, wa) {
+    let s1 = -1;
+    if (m.order.length === 1) s1 = m.order[0];
+    pe.bgl = m.bgl; pe.layoutK = m.layoutK; pe.order = m.order; pe.s1 = s1; pe.s1mask = s1 >= 0 ? (1 << s1) : 0;
+    pe.sten = m.sten; pe.blend = m.blend; pe.instanced = m.instanced; pe.useDt = m.useDt;
+    pe.uDiscard = m.uDiscard || null; pe.emptyBinds = !!m.emptyBinds; pe.usesDs = !!m.usesDs; pe.hasDs = !!m.hasDs; pe.isSnow = !!m.isSnow; pe.isGamma = !!m.isGamma; pe.isSsaoGen = !!m.isSsaoGen; pe.isSsaoHBlur = !!m.isSsaoHBlur; pe.isSsaoVBlur = !!m.isSsaoVBlur;
+    pe.cwrite = m.cwrite ?? 15; pe.fullOpaque = !!m.fullOpaque; pe.vsNdc = !!m.vsNdc; pe.vsQuad2d = !!m.vsQuad2d;
+    pe.v0Stride = m.v0Stride || 0; pe.v0Off = m.v0Off ?? -1; pe.v0Fmt = m.v0Fmt || '';
+    pe.istr = instStrides(h, wa, m.order);
+  }
+  function attachPipeWaiter(e, pe) {
+    if (!e.waiters) { e.waiters = []; critPending++; }
+    e.waiters.push(pe);
+  }
+  function settlePipeWaiters(e, p) {
+    const ws = e.waiters;
+    if (!ws) return;
+    e.waiters = null;
+    critPending--;
+    for (let i = 0; i < ws.length; i++) {
+      const w = ws[i];
+      if (p) w.p = p;
+      w.late = false;
+    }
+    if (!lost && !stopped) pcPump();
+  }
   const pktFreshKeys = new Set();
-  const pktDefer = new Map();                 // packet's deferred GPU_PIPE ids -> job
   const deferQ = [];                          // new pipelines waiting for a compile slot (bounded work per tick)
   let deferActive = 0;                        // new-pipeline createRenderPipelineAsync calls in flight
   const DEFER_MAX = Math.max(1, opts.pipeCompileMax ?? Infinity);   // parked pipelines all compile at once, as gen0 (a4ef6e1) did
+  // Every pipeline of the game is made here. On an engine that compiles on the submit queue (pcSerialEngine) web/pipe_helper.js compiles
+  // it first on its own queue and the create below finds Metal's code ready. HELPERS of them work side by side, one job each, what a
+  // frame waits for first. helper: null not needed yet, false gone for good or not WebKit (then pcPump's pauses are all there is).
+  // Once pictures are on screen every WebKit goes that way, seen to be serial or not: on a repeat visit Metal's cache answers the whole
+  // pre-warm in 5 s, pcProbe has nothing slow to measure, and the first pipeline that is really new held the picture 797 ms (iPhone 15 Pro).
+  let helper = IS_WEBKIT && !useBundle && typeof Worker === 'function' ? null : false, helperN = 0;      // else the list of {w, job}
+  const HELPERS = 3, beside = () => helper !== false && (pcSerialEngine || !firstFrame);
+  const helperQ = [], pipeLog = [];                                 // pipeLog: [ended at, urgent, ms queued, ms in the helper, ms of the create here]
+  async function createPipe(desc, urgent = false) {
+    const t0 = performance.now(); let t1 = t0, ms = 0;
+    if (beside() && !lost && !stopped) {
+      const text = helperDesc(desc);
+      if (text) await new Promise(done => { const job = { text, done, id: ++helperN, at: 0, ms: 0 }; job.done = () => { t1 = job.at; ms = job.ms; done(); }; if (urgent) helperQ.unshift(job); else helperQ.push(job); helperNext(); });
+    }
+    const t2 = performance.now(), p = await device.createRenderPipelineAsync(desc);
+    if (pipeLog.length < 3000) pipeLog.push([Math.round(performance.now()), +urgent, Math.round(ms ? t1 - t0 : 0), Math.round(ms), Math.round(performance.now() - t2)]);
+    return p;
+  }
+  function helperDesc(d) {
+    const layout = pipeText.get(d.layout), vs = pipeText.get(d.vertex.module), ps = d.fragment && pipeText.get(d.fragment.module);
+    if (!layout || !vs || (d.fragment && !ps)) return null;
+    return { ...d, layout, vertex: { ...d.vertex, module: vs }, fragment: d.fragment && { ...d.fragment, module: ps } };
+  }
+  function helperNext() {
+    while (helperQ.length && helper !== false) {
+      let h = helper?.find(x => !x.job);
+      if (!h && helper && helper.length >= HELPERS) return;
+      try {
+        if (!h) {
+          (helper ||= []).push(h = { w: new Worker(new URL('pipe_helper.js', opts.helperBase || globalThis.document?.baseURI || globalThis.location.href)), job: null });
+          const me = h;
+          me.w.onmessage = ({ data }) => {
+            if (!helper || !helper.includes(me)) return;
+            if (data.dead !== undefined) return helperEnd(data.dead);
+            const job = me.job;
+            if (!job || data.id !== job.id) return;
+            clearTimeout(job.late); me.job = null; job.ms = data.ms;
+            cumStats.helped = (cumStats.helped || 0) + 1; cumStats.helpedMs = Math.round((cumStats.helpedMs || 0) + data.ms);
+            globalThis.rnRumHelped?.(data.ms);
+            job.done(); helperNext();
+          };
+          me.w.onerror = e => { e.preventDefault?.(); if (helper && helper.includes(me)) helperEnd(e.message || 'worker error'); };
+          me.w.postMessage({ features: requiredFeatures, limits: stageLimits(adapter) });
+        }
+        const job = h.job = helperQ.shift();
+        job.at = performance.now();
+        job.late = setTimeout(() => helperEnd('no answer for 20 s'), 20000);
+        h.w.postMessage({ id: job.id, desc: job.text });
+      } catch (e) { helperEnd(e?.message || e); }
+    }
+  }
+  // why: one failed, and none is tried again on this device. No why: the renderer stops.
+  function helperEnd(why) {
+    const gone = helper || [], jobs = helperQ.splice(0);
+    helper = false;
+    for (const h of gone) { try { h.w.terminate(); } catch {} if (h.job) { clearTimeout(h.job.late); jobs.unshift(h.job); h.job = null; } }
+    if (why && !lost && !stopped) report(`gpu.js: the compile helper is gone (${why}): pipelines compile between frames again`);
+    for (const j of jobs) j.done();
+  }
+  onLoss.wait(new Promise(() => {})).then(() => helperEnd());
+  onAbort.wait(new Promise(() => {})).then(() => helperEnd());
   function pumpDefer(maxJobs = 1) {
+    if (lost || stopped) return;
     let n = 0;
     while (deferQ.length && deferActive < DEFER_MAX && n < maxJobs) {
       const job = deferQ.shift();
@@ -2157,93 +3377,84 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     }
   }
   function startDeferJob(job) {
-    if (!job || job.state !== 'queued') return;
-    const { raw, vsId, psId, dlId, vsObj, psObj, dlObj, e, key } = job;
-    // Build the descriptor from the shader/decl objects captured when the packet arrived, so a later GPU_FREE or
-    // id reuse cannot race a queued compile. No descOfWith call is repeated: each pipeline describes exactly once.
-    const d = descOfWith(raw, 0, id => (id === vsId ? vsObj : id === psId ? psObj : null), id => (id === dlId ? dlObj : null));
+    if (lost || stopped || !job || job.state !== 'queued') return;
+    const { raw, vsObj, psObj, dlObj, e, key } = job;
+    // Build the descriptor from the immutable shader/decl objects captured when the packet arrived, decoupled from
+    // numeric pipeline/shader IDs so recycled IDs can never alias a queued compile.
+    const d = descOfObjs(raw, 0, vsObj, psObj, dlObj);
     if (!d) {
       job.state = 'failed';
+      e.defer = null;
       if (warm.get(key) === e) warm.delete(key);
-      if (job.pe && pipeArr[job.id] === job.pe) { pipeArr[job.id] = undefined; livePipes--; }
+      settlePipeWaiters(e, null);
       return;
     }
     const meta = pipeMeta(d);
-    const pe = job.pe;
     e.meta = meta; e.defer = null;
-    if (pe) {
-      let s1 = -1;
-      if (d.order.length === 1) s1 = d.order[0];
-      Object.assign(pe, { pNoDs: null, noDsRaw: (d.hasDs && !d.usesDs) ? raw.slice(0, 4 + D_N) : null,
-        noDsKey: key ? key + '|noDs' : null, order: d.order, s1, s1mask: s1 >= 0 ? (1 << s1) : 0,
-        sten: d.sten, blend: d.blend, instanced: d.instanced, useDt: d.useDt, uDiscard: d.uDiscard || null,
-        emptyBinds: !!d.emptyBinds, usesDs: !!d.usesDs, hasDs: !!d.hasDs, cwrite: d.cwrite ?? 15,
-        fullOpaque: !!d.fullOpaque, vsNdc: !!d.vsNdc, vsQuad2d: !!d.vsQuad2d,
-        v0Stride: d.v0Stride || 0, v0Off: d.v0Off ?? -1, v0Fmt: d.v0Fmt || '',
-        istr: instStrides(raw, 4, d.order) });
+    if (e.waiters) {
+      for (let i = 0; i < e.waiters.length; i++) applyPipeMeta(e.waiters[i], meta, raw, 4);
     }
     job.state = 'started';
     deferActive++;
-    e.promise = device.createRenderPipelineAsync(d.desc).then(q => {
+    const t0 = performance.now();
+    e.promise = createPipe(d.desc, true).then(q => {
       e.p = q; e.promise = null;
-      if (pe) { pe.p = q; pe.late = false; }
+      if (!beside()) costSeen(performance.now() - t0);   // there the time includes the helper's queue
+      settlePipeWaiters(e, q);
     }, err => {
       e.promise = null;
       if (warm.get(key) === e) warm.delete(key);
-      if (pe) pe.late = false;
-      report(`gpu.js: pipeline refused, its draws are skipped: ${err.message}`);
+      settlePipeWaiters(e, null);
+      if (!lost) report(`gpu.js: pipeline refused, its draws are skipped: ${err.message}`);
     }).finally(() => {
       deferActive--;
-      pumpDefer(1);
-      pcPump();
+      if (!lost && !stopped) { pumpDefer(1); pcPump(); }
     });
   }
-  const noDsCache = new Map();
+  const noDsCache = new Map(), noDsBusy = new Set();
+  // Never compiles on the frame: null until the async pipeline lands, and the caller keeps the depth-stencil pass.
+  // Built strictly from the captured shader/decl objects on pe.e (never re-resolving numeric shader IDs).
   function getNoDsPipe(pe) {
-    if (!pe || !pe.hasDs || pe.usesDs) return null;
-    if (pe.pNoDs) return pe.pNoDs;
-    if (pe.noDsKey && noDsCache.has(pe.noDsKey)) return (pe.pNoDs = noDsCache.get(pe.noDsKey));
-    if (!pe.noDsRaw) return null;
-    const raw = pe.noDsRaw.slice();
+    const e = pe?.e;
+    if (lost || stopped || !pe || !e || !pe.hasDs || pe.usesDs) return null;
+    if (e.pNoDs) return e.pNoDs;
+    const cacheKey = e.key ? e.key + '|noDs' : null;
+    if (cacheKey && noDsCache.has(cacheKey)) return (e.pNoDs = noDsCache.get(cacheKey));
+    const busy = cacheKey || e;
+    if (!e.raw || !e.vsObj || !e.psObj || !e.dlObj || e.noDsPending || noDsBusy.has(busy)) return null;
+    const raw = e.raw.slice();
     raw[2] = GPU_NODS; // strip depth-stencil format
-    const d = descOf(raw, 0);
+    const d = descOfObjs(raw, 0, e.vsObj, e.psObj, e.dlObj);
     if (!d) return null;
-    const p = device.createRenderPipeline(d.desc);
-    pe.pNoDs = p;
-    if (pe.noDsKey) noDsCache.set(pe.noDsKey, p);
-    return p;
+    e.noDsPending = true; noDsBusy.add(busy); pending++;
+    createPipe(d.desc).then(p => {
+      e.pNoDs = p;
+      if (cacheKey) noDsCache.set(cacheKey, p);
+    }, err => {
+      e.raw = null;                      // refused once: do not ask again every frame
+      if (!lost) report(`gpu.js: no-depth pipeline refused, its pass keeps depth: ${err.message}`);
+    }).finally(() => { e.noDsPending = false; noDsBusy.delete(busy); pending--; });
+    return null;
   }
   function makePipe(h, a) {
-    const id = h[a], job = pktDefer.get(id);
-    const key = job ? job.key : pipeKey(h, a);
-    if (key && !pipeUse.has(key)) pipeUse.set(key, Math.round(performance.now()));
-    if (job) {
-      if (pipeArr[id]) evictBundlesFor(pipeArr[id].uid);
-      if (job.state === 'failed') {
-        note('pipeobj', 'a pipeline names a shader or declaration the renderer does not have');
-        if (pipeArr[id] !== undefined) { pipeArr[id] = undefined; livePipes--; }
-        return;
-      }
-      const pe = job.pe;
-      if (pipeArr[id] === undefined) livePipes++;
-      pipeArr[id] = pe;
-      pk.pipes++;
-      if (key) pcRecord(key, h, a);
-      if (!pe.p && pe.late) { pk.parked++; cumStats.parked = (cumStats.parked || 0) + 1; }
+    const id = h[a], wa = a + 4;
+    if (pipeArr[id]) evictBundlesFor(pipeArr[id].uid);
+    const vsObj = getLiveSh(h[wa + D_VS]), psObj = getLiveSh(h[wa + D_PS]), dlObj = getLiveDl(h[wa + D_DECL]);
+    if (MF) midOf[id] = vsObj?.mid ? { vs: vsObj.mid, ps: psObj?.mid || globalThis.MID_NONE } : null;
+    if (!vsObj || !psObj || !dlObj) {
+      note('pipeobj', 'a pipeline names a shader or declaration the renderer does not have');
+      if (pipeArr[id] !== undefined) { pipeArr[id] = undefined; livePipes--; }
       return;
     }
-    if (pipeArr[id]) evictBundlesFor(pipeArr[id].uid);
+    const key = pipeKey(h, a);
+    if (key && !pipeUse.has(key)) pipeUse.set(key, Math.round(performance.now()));
     const pre = key && warm.get(key);
-    const wa = a + 4;
     if (pre && pre.p && pre.meta) {
-      const m = pre.meta;
-      let s1 = -1;
-      if (m.order.length === 1) s1 = m.order[0];
-      const pe = { p: pre.p, pNoDs: null, noDsRaw: (m.hasDs && !m.usesDs) ? h.slice(a, a + 4 + D_N) : null, noDsKey: key ? key + '|noDs' : null,
-        uid: nextUid++, order: m.order, s1, s1mask: s1 >= 0 ? (1 << s1) : 0, sten: m.sten, blend: m.blend, instanced: m.instanced, useDt: m.useDt,
-        uDiscard: m.uDiscard || null, emptyBinds: !!m.emptyBinds, usesDs: !!m.usesDs, hasDs: !!m.hasDs, cwrite: m.cwrite ?? 15,
-        fullOpaque: !!m.fullOpaque, vsNdc: !!m.vsNdc, vsQuad2d: !!m.vsQuad2d, v0Stride: m.v0Stride || 0, v0Off: m.v0Off ?? -1, v0Fmt: m.v0Fmt || '',
-        istr: instStrides(h, wa, m.order) };
+      const pe = { p: pre.p, e: pre, uid: nextUid++, late: false };
+      applyPipeMeta(pe, pre.meta, h, wa);
+      if (!pre.raw && pre.meta.hasDs && !pre.meta.usesDs) {
+        pre.raw = h.slice(a, a + 4 + D_N); pre.vsObj = vsObj; pre.psObj = psObj; pre.dlObj = dlObj;
+      }
       if (pipeArr[id] === undefined) livePipes++;
       pipeArr[id] = pe;
       pk.pipes++;
@@ -2251,25 +3462,19 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       if (!pktFreshKeys.has(key)) { pk.prehits++; cumStats.prehits++; }
       return;
     }
-    if (pre && pre.meta && pre.promise) {            // compiling past budget with its descriptor already built
-      const m = pre.meta;
-      let s1 = -1;
-      if (m.order.length === 1) s1 = m.order[0];
-      const pe = { p: null, pNoDs: null, noDsRaw: (m.hasDs && !m.usesDs) ? h.slice(a, a + 4 + D_N) : null, noDsKey: key ? key + '|noDs' : null,
-        uid: nextUid++, order: m.order, s1, s1mask: s1 >= 0 ? (1 << s1) : 0, sten: m.sten, blend: m.blend, instanced: m.instanced, useDt: m.useDt,
-        uDiscard: m.uDiscard || null, emptyBinds: !!m.emptyBinds, usesDs: !!m.usesDs, hasDs: !!m.hasDs, cwrite: m.cwrite ?? 15,
-        fullOpaque: !!m.fullOpaque, vsNdc: !!m.vsNdc, vsQuad2d: !!m.vsQuad2d, v0Stride: m.v0Stride || 0, v0Off: m.v0Off ?? -1, v0Fmt: m.v0Fmt || '',
-        istr: instStrides(h, wa, m.order), late: true };
+    if (pre && (pre.promise || pre.defer)) {          // compiling or queued in deferQ: attach slot waiter to content entry
+      const pe = { p: null, e: pre, uid: nextUid++, late: true };
+      if (pre.meta) applyPipeMeta(pe, pre.meta, h, wa);
+      if (!pre.raw) { pre.raw = h.slice(a, a + 4 + D_N); pre.vsObj = vsObj; pre.psObj = psObj; pre.dlObj = dlObj; }
+      attachPipeWaiter(pre, pe);
       if (pipeArr[id] === undefined) livePipes++;
       pipeArr[id] = pe;
       pk.pipes++;
       if (key) pcRecord(key, h, a);
-      pk.parked++; cumStats.parked = (cumStats.parked || 0) + 1; critPending++;
-      pre.promise.then(() => { if (pipeArr[id] === pe) { if (pre.p) { pe.p = pre.p; pe.late = false; } else pe.late = false; } })
-        .finally(() => { critPending--; pcPump(); });
+      pk.parked++; cumStats.parked = (cumStats.parked || 0) + 1;
       return;
     }
-    const d = descOf(h, a);
+    const d = descOfObjs(h, a, vsObj, psObj, dlObj);
     if (!d) {
       note('pipeobj', 'a pipeline names a shader or declaration the renderer does not have');
       if (pipeArr[id] !== undefined) { pipeArr[id] = undefined; livePipes--; }
@@ -2277,59 +3482,46 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     }
     const { desc } = d;
     const meta = pipeMeta(d);
-    let s1 = -1;
-    if (d.order.length === 1) s1 = d.order[0];
-    const pe = { p: null, pNoDs: null, noDsRaw: (d.hasDs && !d.usesDs) ? h.slice(a, a + 4 + D_N) : null, noDsKey: key ? key + '|noDs' : null,
-      uid: nextUid++, order: d.order, s1, s1mask: s1 >= 0 ? (1 << s1) : 0, sten: d.sten, blend: d.blend, instanced: d.instanced, useDt: d.useDt,
-      uDiscard: d.uDiscard || null, emptyBinds: !!d.emptyBinds, usesDs: !!d.usesDs, hasDs: !!d.hasDs, cwrite: d.cwrite ?? 15,
-      fullOpaque: !!d.fullOpaque, vsNdc: !!d.vsNdc, vsQuad2d: !!d.vsQuad2d, v0Stride: d.v0Stride || 0, v0Off: d.v0Off ?? -1, v0Fmt: d.v0Fmt || '',
-      istr: instStrides(h, wa, d.order) };
+    const raw = (d.hasDs && !d.usesDs) ? h.slice(a, a + 4 + D_N) : null;
+    const e = { key, p: null, promise: null, meta, defer: null, waiters: null, pNoDs: null, noDsPending: false,
+      vsObj: raw && vsObj, psObj: raw && psObj, dlObj: raw && dlObj, raw };
+    const pe = { p: null, e, uid: nextUid++, late: false };
+    applyPipeMeta(pe, meta, h, wa);
     if (pipeArr[id] === undefined) livePipes++;
     pipeArr[id] = pe;
     pk.pipes++;
     if (key) pcRecord(key, h, a);
-    if (pre && pre.p) {
-      pre.meta = meta;
-      pe.p = pre.p;
-      if (!pktFreshKeys.has(key)) { pk.prehits++; cumStats.prehits++; }
-      return;
-    }
-    if (pre && pre.promise) {                       // still compiling past the packet's budget: park, never compile twice
-      pre.meta = meta;
-      pe.late = true; pk.parked++; cumStats.parked = (cumStats.parked || 0) + 1; critPending++;
-      pre.promise.then(() => { if (pipeArr[id] === pe) { if (pre.p) { pe.p = pre.p; pe.late = false; } else pe.late = false; } })
-        .finally(() => { critPending--; pcPump(); });
-      return;
-    }
     if (pipeMode === 'sync') {
       // Strict fallback: if an async pre-warm was unavailable or failed, compile synchronously so zero draws are ever dropped.
       pk.syncFallbacks++; cumStats.syncFallbacks++;
       device.pushErrorScope('validation');
-      pe.p = device.createRenderPipeline(desc);
-      if (key) warm.set(key, { p: pe.p, promise: null, meta });
-      device.popErrorScope().then(e => {
-        if (e) {
+      e.p = pe.p = device.createRenderPipeline(desc);
+      if (key) warm.set(key, e);
+      device.popErrorScope().then(err => {
+        if (err && !lost) {
           if (pipeArr[id] === pe) pe.p = null;
-          if (key && warm.get(key)?.p === pe.p) warm.delete(key);
-          report(`gpu.js: pipeline refused, its draws are skipped: ${e.message}`);
+          e.p = null;
+          if (key && warm.get(key) === e) warm.delete(key);
+          report(`gpu.js: pipeline refused, its draws are skipped: ${err.message}`);
         }
       }, scopeLost);
       return;
     }
-    const e = { p: null, promise: null, meta };
     if (key) warm.set(key, e);
+    pe.late = true;
+    attachPipeWaiter(e, pe);
     pending++;
-    e.promise = device.createRenderPipelineAsync(desc).then(q => { pe.p = q; e.p = q; e.promise = null; }, err => {
+    e.promise = createPipe(desc, true).then(q => { e.p = q; e.promise = null; settlePipeWaiters(e, q); }, err => {
       e.promise = null;
       if (key && warm.get(key) === e) warm.delete(key);
-      report(`gpu.js: pipeline refused, its draws are skipped: ${err.message}`);
+      settlePipeWaiters(e, null);
+      if (!lost) report(`gpu.js: pipeline refused, its draws are skipped: ${err.message}`);
     }).finally(() => pending--);
   }
 
   // ---- persistent pipeline & shader cache (IndexedDB v2, DXVK state cache by content): every pipeline, shader WGSL
-  // and vertex declaration the game creates is recorded by content hash. On repeat visits, startGpu() immediately starts
-  // compiling all previously-seen shader modules and render pipelines asynchronously via createRenderPipelineAsync()
-  // during WASM boot BEFORE frame 1 arrives, eliminating compilation stutters with zero dropped draws.
+  // and vertex declaration the game creates is recorded by content hash. Keep the shipped order on repeat boots.
+  // History outside the seed is eligible only when a matching stage arrives, in spare menu/loading time.
   // opts.pipeCache: false disables it (A/B), 'clear' starts from an empty store.
   const PC_N = 3 + D_TEX;                // words kept: color GF, depth GF, f32 mask, D_* up to the stage block
   function pipeKeyWith(h, a, getSh, getDl) {
@@ -2346,7 +3538,35 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const pcNew = [], pcNewS = [], pcNewD = [], pcWait = new Map(), byHash = new Map();
   const pcShadersByHash = new Map(), pcDeclsByHash = new Map();
   let pcDb = null, pcFlush = 0, pcInFlight = 0, packetCompiling = 0, pcSerial = 0;
-  const pcQueue = [];
+  const pcQueue = [], pcHistory = [], pcStored = [];
+  // The player's own chapter seeds: scene -> ids (fnv of the pipeline key) of what was DRAWN in it. A returning player compiles the
+  // chapter being loaded, not every chapter ever visited. A database of its own: the pipeline store keeps its version.
+  const scOwn = new Map(), scDirty = new Set(), scById = new Map(), keyId = k => fnv(k).toString(36);
+  let scDb = null, scNo = 0, scSet = null, scTimer = 0;
+  function scFlush() {
+    scTimer = 0;
+    if (!scDb || !scDirty.size) return;
+    try { const st = scDb.transaction(['c'], 'readwrite').objectStore('c'); for (const n of scDirty) st.put([...scOwn.get(n)], n); scDirty.clear(); } catch {}
+  }
+  function scDrawn(pe) {                 // first draw of this pipeline since the scene began
+    pe.scn = scNo; if (pe.e) pe.e.scn = scNo;
+    const k = pe.e?.key;
+    if (!scSet || !k) return;
+    const id = keyId(k);
+    if (scSet.has(id)) return;
+    scSet.add(id); scDirty.add(pcScene2);
+    if (!scTimer) scTimer = setTimeout(scFlush, 1000);
+  }
+  let pcScene2 = '';                     // the chapter the game is in, whether or not it has a file
+  function scEnter(name) { if (name === pcScene2) return; pcScene2 = name; scNo++; if (!(scSet = scOwn.get(name))) scOwn.set(name, scSet = new Set()); }
+  // Don't build semantic and draw-table variants of every prior chapter's shaders at startup.
+  function pcShader(h) {
+    const sv = pcShadersByHash.get(h);
+    if (!sv || sv.mods) return sv;
+    const sh = pcShaderOf(h, sv);
+    pcShadersByHash.set(h, sh);
+    return sh;
+  }
   const idb = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
   if (opts.pipeCache !== false && typeof indexedDB !== 'undefined') {
     try {
@@ -2375,7 +3595,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       ]);
       for (let i = 0; i < sKeys.length; i++) {
         pcKnownS.add(sKeys[i]);
-        pcShadersByHash.set(sKeys[i], pcShaderOf(sKeys[i], sVals[i]));
+        pcShadersByHash.set(sKeys[i], sVals[i]);
       }
       for (let i = 0; i < dKeys.length; i++) {
         const h = dKeys[i], dv = dVals[i];
@@ -2383,13 +3603,20 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         dv.hash = h;
         pcDeclsByHash.set(h, dv);
       }
-      let bootImmediate = 0;
       const order = pKeys.map((_, i) => i).sort((x, y) => (pVals[x].n ?? 1e9) - (pVals[y].n ?? 1e9));
       for (const i of order) {
-        if (pcAdd(pKeys[i], pVals[i])) bootImmediate++;
+        pcStored.push([pKeys[i], pVals[i]]);
         pcSerial = Math.max(pcSerial, (pVals[i].n ?? -1) + 1);
       }
-      report(`gpu.js: pipeline cache: ${pKeys.length} pipelines (${bootImmediate} boot-prewarmed, ${sKeys.length} shaders, ${dKeys.length} decls)`);
+      try {
+        const o2 = indexedDB.open('rn-gpu-scenes', 1);
+        o2.onupgradeneeded = () => o2.result.createObjectStore('c');
+        scDb = await idb(o2);
+        if (opts.pipeCache === 'clear') await idb(scDb.transaction(['c'], 'readwrite').objectStore('c').clear());
+        const st = () => scDb.transaction(['c'], 'readonly').objectStore('c'), [n, v] = await Promise.all([idb(st().getAllKeys()), idb(st().getAll())]);
+        n.forEach((x, i) => scOwn.set(x, new Set(v[i])));
+      } catch { scDb = null; }
+      report(`gpu.js: pipeline cache: ${pKeys.length} pipelines (${sKeys.length} shaders, ${dKeys.length} decls), own lists of ${scOwn.size} chapters`);
     } catch (e) { pcDb = null; report('gpu.js: pipeline cache unavailable: ' + (e?.message || e)); }
   }
   // opts.pipeSeed: records shipped with the build ([key, {vs, ps, decl, w}] from pipesExport() of earlier runs, DXVK's
@@ -2400,25 +3627,33 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   // compile in that order, then the rest; a seed without `core` is all core. Only the order changes: compiling fewer at a
   // time on 4 threads (2 at boot, 1 in play) lost 3.4x the draws with a modelled slow compiler (docs/sota/003-gpu-dawn-heap.md).
   const pcRest = [];                     // seeded pipelines outside the core, in seed order
+  // Chapters share little (72 of 762 pipelines between 1 and 2), and a weak machine cannot compile every chapter's during its boot. So each
+  // chapter has a seed of its own, <seed>.<scene>.json (tools/gpu/seed_scenes.mjs), named in seed.scenes: setScene() reads it when the game
+  // starts to load that chapter. Its pipelines go first and, with a slow compiler, nothing else speculative compiles
+  // from then on, unless seed.part names it: a file from a session that entered the chapter late lacks what earlier chapters had drawn.
   let seeded = 0, seededBoot = 0;
   const seedFull = opts.pipeSeed && !Array.isArray(opts.pipeSeed) ? opts.pipeSeed : null;
   const seedEntries = x => Array.isArray(x) ? x : (x ? Object.entries(x) : []);
   const compatHash = new Map();          // compatibility mode: seed shader hash -> hash of the text this device runs
-  if (seedFull) {
-    for (const [h, sv] of seedEntries(seedFull.s)) {
-      // The seed was recorded on a core device. parseShader hashes the text after compatSrgb, which rewrites every pixel
-      // shader: without the same rewrite here no seeded pipeline ever matches one of the game's.
-      const code = compat ? compatSrgb(sv.code, !!sv.isPs) : sv.code, hh = code === sv.code ? h : shaderHash(sv.isPs, sv.inputs, code);
+  function seedParts(seed) {
+    for (const [h, sv] of seedEntries(seed.s)) {
+      // The seed was recorded on a core device. parseShader hashes the text after shaderText, which may rewrite pixel
+      // shaders: without the same rewrite here those seeded pipelines never match the game's.
+      const code = shaderText(sv.code, !!sv.isPs), hh = code === sv.code ? h : shaderHash(sv.isPs, sv.inputs, code);
       if (hh !== h) compatHash.set(h, hh);
-      if (!pcShadersByHash.has(hh)) pcShadersByHash.set(hh, pcShaderOf(hh, { ...sv, code }));      // a lost device reads the seed again
+      if (!pcShadersByHash.has(hh)) pcShadersByHash.set(hh, { ...sv, code });      // a lost device reads the seed again
     }
-    for (const [h, dv] of seedEntries(seedFull.d)) if (!pcDeclsByHash.has(h)) { dv.hash = h; pcDeclsByHash.set(h, dv); }
+    for (const [h, dv] of seedEntries(seed.d)) if (!pcDeclsByHash.has(h)) { dv.hash = h; pcDeclsByHash.set(h, dv); }
   }
-  const coreN = seedFull?.core ?? Infinity;
+  function seedPipe(k0, v0) {
+    const vs = compatHash.get(v0.vs) || v0.vs, ps = compatHash.get(v0.ps) || v0.ps;
+    return { k: compatHash.size ? [vs, ps, v0.decl, k0.slice(k0.lastIndexOf('|') + 1)].join('|') : k0, v: { ...v0, vs, ps, w: Uint32Array.from(v0.w) } };
+  }
+  if (seedFull) seedParts(seedFull);
+  const coreN = seedFull?.core ?? (seedFull?.p || opts.pipeSeed || []).length;
   let nth = 0;
   for (const [k0, v0] of (seedFull ? seedFull.p : opts.pipeSeed) || []) {
-    const vs = compatHash.get(v0.vs) || v0.vs, ps = compatHash.get(v0.ps) || v0.ps, v = { ...v0, vs, ps, w: Uint32Array.from(v0.w) };
-    const k = compatHash.size ? [vs, ps, v0.decl, k0.slice(k0.lastIndexOf('|') + 1)].join('|') : k0;
+    const { k, v } = seedPipe(k0, v0), { vs, ps } = v;
     const isCore = nth++ < coreN;
     if (pcKnown.has(k)) continue;
     seeded++;
@@ -2431,6 +3666,71 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     for (const hh of [vs, ps]) { let l = pcWait.get(hh); if (!l) pcWait.set(hh, l = []); l.push(r); }
   }
   if (seeded) report(`gpu.js: pipeline cache: ${seeded} pipelines seeded (${seededBoot} core first, ${pcRest.length} to follow)`);
+  const baseKeys = new Set(pcKnown);     // the shipped base seed, before the player's own history joins (trimWarm)
+  // Register history last so even an old DB containing the entire seed cannot displace the core.
+  // The host sends a stage on use. One stage is a hint for its siblings, never a reason to compile
+  // unrelated chapters. packetPipes still starts actual misses immediately and owns their warm entries.
+  const scTagged = new Set(); for (const l of scOwn.values()) for (const id of l) scTagged.add(id);
+  if (scOwn.size) for (const [k0, v0] of (seedFull ? seedFull.p : opts.pipeSeed) || []) { const { k, v } = seedPipe(k0, v0); scById.set(keyId(k), [k, v]); }
+  for (const [key, v] of pcStored) {
+    if (v.w?.length === PC_N && scTagged.has(keyId(key))) { scById.set(keyId(key), [key, v]); pcKnown.add(key); continue; }
+    if (pcKnown.has(key) || v.w?.length !== PC_N) continue;
+    if (!pcShadersByHash.has(v.vs) || !pcShadersByHash.has(v.ps) || !pcDeclsByHash.has(v.decl)) continue;
+    pcKnown.add(key);
+    const r = { key, ...v, missing: 1, boot: true, history: true };
+    for (const hh of [v.vs, v.ps]) { let l = pcWait.get(hh); if (!l) pcWait.set(hh, l = []); l.push(r); }
+  }
+  pcStored.length = 0;
+  // Each chapter leaves hundreds of pipelines behind and nothing ever dropped them (4,098-8,850 held after 45 minutes). When the game
+  // loads another chapter, those not drawn since before the chapter that just ended go, except the shipped base seed (a fixed set), what
+  // the new chapter's list names (`keep`) and everything a live pipeline id still uses. One that comes back compiles like a new one.
+  let trimmedAt = 0;
+  function trimWarm(keep) {
+    if (trimmedAt === scNo) return;
+    trimmedAt = scNo;
+    const live = new Set();
+    for (const pe of pipeArr) if (pe) live.add(pe.e);
+    let n = 0;
+    for (const [k, e] of warm) {
+      if (e.scn === undefined) e.scn = scNo - 1;       // made during the chapter that just ended (or before the first one)
+      if (e.scn >= scNo - 1 || !e.p || e.noDsPending || live.has(e) || baseKeys.has(k) || keep?.has(k)) continue;
+      warm.delete(k); noDsCache.delete(k + '|noDs'); n++;
+    }
+    cumStats.warmTrimmed = (cumStats.warmTrimmed || 0) + n;
+    if (n) report(`gpu.js: ${n} pipelines of earlier chapters dropped, ${warm.size} kept`);
+  }
+  // The game started to load scene `name` ('m01'..'m15', 'free'). Resolves to how many pipelines it still has to compile (-1: nothing known).
+  async function setScene(name, guess = false) {
+    if (!guess) scEnter(name);
+    const own = scOwn.get(name), ownN = own ? own.size : 0, filed = !!(opts.sceneSeed && seedFull?.scenes?.includes(name));
+    if (lost || stopped || (guess && pcScene)) return -1;
+    if (name === pcScene) { if (!guess) pcGuess = false; return -1; }
+    if (!filed && !ownN) {     // a chapter without a seed: the wrong guess goes last and the base seed goes on
+      if (!guess && pcScene) { pcRest.push(...pcQueue.splice(0)); pcScene = ''; pcGuess = false; pcPump(); }
+      if (!guess) trimWarm();
+      return -1;
+    }
+    pcScene = name; pcGuess = guess; pcOnly = (filed && !seedFull.part?.includes(name)) || ownN >= 100;
+    let seed = null;
+    const mineIds = ownN ? [...own] : [];
+    if (filed) try { const r = await fetch(`${opts.sceneSeed}.${name}.json`); if (r.ok) seed = await r.json(); } catch {}
+    if (!seed && mineIds.length) seed = { p: [], s: [], d: [] };
+    if (!seed || lost || stopped || name !== pcScene) { if (!seed && name === pcScene) { pcScene = ''; if (!guess) trimWarm(); } return -1; }      // a later scene won
+    seedParts(seed);
+    const mine = new Map(), listed = new Set();          // still to compile; all it names, compiled or not
+    for (const id of mineIds) { const r = scById.get(id); if (r) listed.add(r[0]); if (r && !warm.has(r[0]) && pcShadersByHash.has(r[1].vs) && pcShadersByHash.has(r[1].ps) && pcDeclsByHash.has(r[1].decl)) mine.set(r[0], r[1]); }
+    for (const [k0, v0] of seed.p) { const { k, v } = seedPipe(k0, v0); listed.add(k); if (!warm.has(k) && v.w.length === PC_N) mine.set(k, v); }
+    for (const q of [pcQueue, pcRest]) { const l = q.filter(r => !mine.has(r.key)); q.length = 0; for (const r of l) q.push(r); }
+    if (pcQueue.length) pcRest.unshift(...pcQueue.splice(0));
+    for (const [k, v] of mine) pcAdd(k, v);
+    bipartiteOrderQueue(pcQueue);
+    if (!guess) trimWarm(listed);
+    report(`gpu.js: scene ${name}: ${mine.size} pipelines (${mineIds.length} in the player's own list, ${seed.p.length} in the file) left to compile while ${pcGuess ? 'the menu is up' : 'it loads'}`);
+    pcPump();
+    return mine.size;
+  }
+  // The menu's idle cores compile the chapter the player most likely enters, so its load does not have to.
+  const guessScene = () => { if (opts.sceneGuess) setScene(opts.sceneGuess, true); };
   function pcShaderOf(h, sv) {
     return { isPs: !!sv.isPs, code: sv.code, inputs: Array.from(sv.inputs), texMask: sv.texMask,
       cubeMask: sv.cubeMask, cmpMask: sv.cmpMask, volMask: sv.volMask, mods: new Map(), dtMods: new Map(), hash: h,
@@ -2474,6 +3774,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       s: s.map(([h, r]) => [h, { ...r, inputs: Array.from(r.inputs) }]), d };
   }
   function flushPipeCache() {
+    scFlush();
     if (pcFlush) { clearTimeout(pcFlush); pcFlush = 0; }
     const bP = pcNew.splice(0), bS = pcNewS.splice(0), bD = pcNewD.splice(0);
     if (!pcDb || (!bP.length && !bS.length && !bD.length)) return Promise.resolve();
@@ -2515,7 +3816,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     const l = pcWait.get(hash);
     if (!l) return;
     const soon = [];
-    for (const r of l) if (--r.missing === 0) (r.rest ? soon : pcQueue).push(r);   // a pcRest record reaches 0 on its first stage only
+    for (const r of l) if (--r.missing === 0) (r.history ? pcHistory : r.rest ? soon : pcQueue).push(r);   // a pcRest record reaches 0 on its first stage only
     if (soon.length) pcRest.unshift(...soon);      // its later copy finds the key in `warm` and is skipped
     pcWait.delete(hash);
     pcPump();
@@ -2523,39 +3824,83 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   // Safari up to 27.2 compiles createRenderPipelineAsync on the one queue that also runs every submit (bugs.webkit.org 324043,
   // fixed in WebKit main 2026-09-13): each frame waits for all the compiles ahead of it, 1-2.5 s with 8 in flight on an
   // iPhone. No version test: an empty submit sent behind n compiles either comes back at once or only after they settle.
-  let pcSerialEngine = false, pcProbes = 0, pcProbing = false, pcProbeAt = 0, pcSettled = 0, pcCost = 0, pcResume = 0, pcTimer = 0;
+  // The probe runs on every browser: a Windows, Linux or Android driver that compiles on the graphics queue shows the same.
+  let pcSerialEngine = false, pcProbes = 0, pcProbing = false, pcProbeAt = 0, pcSettled = 0, pcCost = 0, pcResume = 0, pcCpuHot = false;
   const pcIsWk = typeof navigator !== 'undefined' && /AppleWebKit/.test(navigator.userAgent) && !/Chrome|Chromium/.test(navigator.userAgent);
+  function setCpuPressure(hot) {
+    const h = !!hot;
+    if (pcCpuHot === h) return false;
+    pcCpuHot = h;
+    if (!h && !lost && !stopped) pcPump();
+    return true;
+  }
   function pcProbe() {
-    if (!pcIsWk || pcSerialEngine || pcProbing || pcProbes >= 40 || pcInFlight < 4) return;
+    if (lost || stopped || pcSerialEngine || pcProbing || pcProbes >= 40 || pcInFlight < (opts.perf ? 2 : 4)) return;
     const t = performance.now();
     if (pcProbes && t - pcProbeAt < 500) return;      // spread over the boot: the first compiles can all come from a cache
     pcProbing = true; pcProbes++; pcProbeAt = t;
     const before = pcSettled, ahead = pcInFlight;
     device.queue.submit([]);
-    device.queue.onSubmittedWorkDone().then(() => {
-      pcProbing = false;
+    device.queue.onSubmittedWorkDone().then(async () => {
       const ms = performance.now() - t;
+      await new Promise(ok => setTimeout(ok, 0));     // WebKit answers this just before the compiles it waited for, in one batch: count after it
+      pcProbing = false;
+      if (lost || stopped) return;
       if (ms > 25 && pcSettled - before >= ahead - 1) {
         pcSerialEngine = true;
-        report(`gpu.js: this browser holds frames while it compiles (${ms | 0} ms behind ${ahead} pipelines): pre-warm runs one at a time, with gaps`);
+        report(`gpu.js: this browser holds frames while it compiles (${ms | 0} ms behind ${ahead} pipelines): they go through web/pipe_helper.js from here on`);
       }
     }, () => { pcProbing = false; });
   }
+  const PC_BOOT_MS = 4;
+  let compileMs = 0;                          // what one pipeline costs here, in-flight neighbours included (recent average)
+  const costSeen = ms => { compileMs = compileMs ? compileMs * .8 + ms * .2 : ms; };
+  const slowCompiler = () => !!(opts.perf || opts.toyotaShadows) && compileMs > 60;
+  const SCENE_SLOW = opts.sceneSlow || 2;      // compiles at once while a chapter loads on a slow compiler: at 50 Mbit/s 4 cost the load 4 s, 2 cost 2 (play_compile_test)
+  let pcScene = '', pcOnly = true, pcGuess = false;     // pcOnly: this scene's file is whole, nothing else needs to compile. pcGuess: pcScene is opts.sceneGuess (the last chapter played, 'm01' for a new player), not yet what the game loads
+  let pcBootT0 = 0, pcBootN = 0, pcBootHeld = false;
   function pcPump() {
+    if (lost || stopped) return;
     // Before frame 1 nothing is rendering yet, so saturate the browser's async compiler during boot
     // (cuts Chrome boot pre-warm ~3.3x and keeps WebKit's IPC pipeline full); throttle to 8 once live.
     // Live, Metal's shader frontend runs at most 2 compiles per process (opus_lit.md F2): every speculative compile in
     // flight delays a pipeline the current frame needs (opus_lit F3: 121 ms with 0 ahead, 422 ms with 8).
+    // CPU pressure serious/critical: pause speculative pre-warm. Not a loading chapter's own: a weak computer is under pressure all the time.
+    const sceneLoads = !!pcScene && pcQueue.length > 0 && lastFrameDraws < 100;
+    if (!firstFrame && pcCpuHot && !sceneLoads) return;
     const critBusy = critPending || packetCompiling || deferActive > 0 || deferQ.length > 0;
     const inMenuOrLoad = firstFrame || (lastFrameDraws < 100 && !critBusy);
-    let limit = inMenuOrLoad ? (pcIsWk ? 8 : (firstFrame ? 64 : 32)) : (critBusy ? SPEC_LIVE : SPEC_IDLE);
-    if (pcSerialEngine) {
+    // A slow compiler (pcBootHeld) gets 8 at a time in menus: about one per core, more only makes the menu's own pipelines wait.
+    let limit = inMenuOrLoad ? (pcIsWk || pcBootHeld ? 8 : (firstFrame ? 64 : 32)) : (critBusy ? SPEC_LIVE : SPEC_IDLE);
+    // Low-end: Intel / AMD / Mali compilers stall under dozens of speculative compiles at once.
+    if (opts.toyotaShadows || opts.perf) limit = inMenuOrLoad ? (pcScene && pcOnly && slowCompiler() ? SCENE_SLOW : 4) : (critBusy ? 0 : 1);
+    // Boot pre-warm must never delay the first picture. The first 16 compiles price this machine: where one costs over
+    // PC_BOOT_MS (every Windows PC, a Mac with a cold cache), the rest wait until a picture is on screen. The pipelines the
+    // first frames draw with do not wait: makePipe compiles what it needs itself.
+    if (firstFrame && !pcIsWk && opts.bootHold !== false) {
+      if (pcBootHeld) return;
+      // Count completions too. Refilling each slot during the sample would admit 31 jobs before the verdict.
+      if (pcBootN < 16) limit = Math.min(limit, 16 - pcBootN);
+    }
+    // At most one history compile outstanding. Never move the backlog into driving.
+    const historyIdle = !firstFrame && inMenuOrLoad && !critBusy && pcHistory.length;
+    // The helpers compile beside the frames: keep each busy with one waiting behind it. pcCost there is mostly the wait in their queue, not work.
+    if (beside()) limit = inMenuOrLoad ? 2 * HELPERS : critBusy ? 0 : 1;
+    if (pcSerialEngine && helper === false) {
       // One in flight compiles as many per second as eight here. Once frames are on screen, rest between two compiles for a
       // multiple of what the last one cost, so pre-warm takes at most 1/4 of the queue in menus and 1/12 in play.
       limit = !firstFrame && critBusy ? 0 : 1;
       const wait = firstFrame ? 0 : pcResume + pcCost * (inMenuOrLoad ? 3 : 11) - performance.now();
       if (limit === 0 || wait > 1) {
-        if (!pcTimer && pcQueue.length + pcRest.length) pcTimer = setTimeout(() => { pcTimer = 0; pcPump(); }, Math.max(16, Math.min(wait, 3000)));
+        if (!pcTimer && (pcQueue.length + pcRest.length || historyIdle)) pcTimer = setTimeout(() => { pcTimer = 0; pcPump(); }, Math.max(16, Math.min(wait, 3000)));
+        return;
+      }
+    } else if (!beside() && !firstFrame && (opts.perf || opts.toyotaShadows) && pcCost > 60 && !(pcScene && inMenuOrLoad && pcQueue.length)) {
+      // Slow background compiler (Windows DXC on Intel gen-9: 500-3700 ms/pipe): rest between speculative compiles
+      // during play so background pre-warm never pins a CPU core or starves driving frames. Fast Metal (<60 ms) is unaffected.
+      const wait = pcResume + Math.min(pcCost * 2, 2000) - performance.now();
+      if (wait > 1) {
+        if (!pcTimer && (pcQueue.length + pcRest.length || historyIdle)) pcTimer = setTimeout(() => { pcTimer = 0; pcPump(); }, Math.max(16, Math.min(wait, 2000)));
         return;
       }
     }
@@ -2563,42 +3908,108 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       // High-priority real cached/seeded pipelines always run before low-priority speculative stage warm-ups;
       // defer speculative stage warm-ups until after Frame 1 is on screen so boot never waits behind throwaway compiles.
       if (!firstFrame && (packetCompiling || (deferQ.length && deferActive >= DEFER_MAX))) break; // critical compiles first
-      const r = pcQueue.shift() || pcRest.shift();
+      const r = pcQueue.shift() || (pcScene && pcOnly && !beside() && !(pcGuess && inMenuOrLoad) && (pcBootHeld || slowCompiler()) ? null : pcRest.shift() || (historyIdle && !pcInFlight && pcHistory.shift()));
       if (!r) break;
       if (warm.has(r.key)) continue;
       const w = new Uint32Array(1 + 3 + D_N);
       w.set(r.w, 1);
-      let d = null;
+      let d = null, vsObj = null, psObj = null, dlObj = null;
       if (r.boot) {
-        const vsObj = pcShadersByHash.get(r.vs), psObj = pcShadersByHash.get(r.ps), dlObj = pcDeclsByHash.get(r.decl);
+        vsObj = pcShader(r.vs); psObj = pcShader(r.ps); dlObj = pcDeclsByHash.get(r.decl);
         if (!vsObj || !psObj || !dlObj) continue;
         w[4 + D_VS] = 1; w[4 + D_PS] = 2; w[4 + D_DECL] = 1;
         d = descOfWith(w, 0, id => (id === 1 ? vsObj : id === 2 ? psObj : null), id => (id === 1 ? dlObj : null));
       } else {
         w[4 + D_VS] = byHash.get(r.vs); w[4 + D_PS] = byHash.get(r.ps); w[4 + D_DECL] = byHash.get(r.decl);
         if (pipeKey(w, 0) !== r.key) continue;                    // an id was reused for other content meanwhile
+        vsObj = typeof shaders !== 'undefined' ? shaders.get(w[4 + D_VS]) : null;
+        psObj = typeof shaders !== 'undefined' ? shaders.get(w[4 + D_PS]) : null;
+        dlObj = typeof decls !== 'undefined' ? decls.get(w[4 + D_DECL]) : null;
         d = descOf(w, 0);
       }
       if (!d) continue;
-      const e = { p: null, promise: null, meta: pipeMeta(d) };
+      const keepRaw = (d.hasDs && !d.usesDs);
+      const e = { key: r.key, p: null, promise: null, meta: pipeMeta(d), defer: null, waiters: null,
+        pNoDs: null, noDsPending: false, vsObj: keepRaw ? vsObj : null, psObj: keepRaw ? psObj : null, dlObj: keepRaw ? dlObj : null, raw: keepRaw ? w : null };
       warm.set(r.key, e);
       pcInFlight++;
       pk.prewarm++;
       if (r.boot) cumStats.bootPrewarm++;
       const t0 = performance.now();
-      e.promise = device.createRenderPipelineAsync(d.desc).then(p => { e.p = p; e.promise = null; }, () => {
+      if (pcInFlight === 1 && !pcBootHeld && (pcBootN < 16 || t0 - pcResume > 1)) { pcBootT0 = t0; pcBootN = 0; }   // from idle: the gap is not compile time
+      e.promise = createPipe(d.desc).then(p => { e.p = p; e.promise = null; if (typeof settlePipeWaiters === 'function') settlePipeWaiters(e, p); }, () => {
         e.promise = null;
         if (warm.get(r.key) === e) warm.delete(r.key);
+        if (typeof settlePipeWaiters === 'function') settlePipeWaiters(e, null);
       }).finally(() => {
         pcInFlight--; pcSettled++;
-        pcResume = performance.now(); pcCost = pcResume - t0;
+        if (firstFrame && !pcBootHeld && !pcIsWk && opts.bootHold !== false && ++pcBootN >= 16 && (performance.now() - pcBootT0) / pcBootN > PC_BOOT_MS) {
+          pcBootHeld = true; cumStats.bootHeldAt = pcBootN;
+          report(`gpu.js: ${((performance.now() - pcBootT0) / pcBootN).toFixed(1)} ms a pipeline: pre-warm waits for the first picture`);
+        }
+        pcResume = performance.now(); pcCost = pcResume - t0; costSeen(pcCost);
         // seed drain clock: bootDone of bootPrewarm settled, the last at bootDoneMs (this worker's performance.now())
-        if (r.boot) { cumStats.bootDone = (cumStats.bootDone || 0) + 1; cumStats.bootDoneMs = Math.round(performance.now()); }
-        pcPump();
+        if (r.boot) {
+          cumStats.bootDone = (cumStats.bootDone || 0) + 1; cumStats.bootDoneMs = Math.round(performance.now());
+          if (!IS_WEBKIT && (cumStats.bootDone % 150 === 0 || (pcQueue.length === 0 && pcInFlight === 0))) {
+            // Trim stale modules beyond 32 most recent and sweep Oilpan
+            while (modCache.size > 32) { const k = modCache.keys().next().value; modBytes -= modCache.get(k).n; modCache.delete(k); oilpanDirty++; }
+            if (pcQueue.length === 0 && pcInFlight === 0) { modCache.clear(); modBytes = 0; oilpanSweep(true); }
+            else oilpanSweep(false);
+          }
+        }
+        if (!lost && !stopped) pcPump();
       });
     }
     pcProbe();
   }
+  // Pipelines that share a shader compile one after another, so few modules are alive at a time: with 32 kept, the 1,012 pipelines of
+  // the shipped seed build 707 modules instead of 1,408. Not on WebKit, which keeps its modules anyway.
+  function bipartiteOrderQueue(q) {
+    if (IS_WEBKIT || q.length < 16) return;
+    const n = q.length, rem = new Map(), adj = new Map();
+    for (let i = 0; i < n; i++) {
+      const r = q[i];
+      for (const s of [r.vs, r.ps]) {
+        if (!s) continue;
+        rem.set(s, (rem.get(s) || 0) + 1);
+        let a = adj.get(s); if (!a) adj.set(s, a = []); a.push(i);
+      }
+    }
+    const done = new Uint8Array(n), live = new Set(), out = [];
+    for (let dc = 0; dc < n; dc++) {
+      let best = -1, bestScore = 1e9;
+      const cands = new Set();
+      for (const s of live) for (const pi of adj.get(s)) if (!done[pi]) cands.add(pi);
+      if (cands.size === 0) {
+        let minDeg = 1e9, minS = null;
+        for (const [s, cnt] of rem) if (cnt > 0 && cnt < minDeg) { minDeg = cnt; minS = s; }
+        if (minS !== null) for (const pi of adj.get(minS)) if (!done[pi]) cands.add(pi);
+      }
+      for (const pi of cands) {
+        let delta = 0, degSum = 0;
+        const r = q[pi];
+        for (const s of [r.vs, r.ps]) {
+          if (!s) continue;
+          if (!live.has(s)) delta += 100;
+          if (rem.get(s) === 1) delta -= 120;
+          degSum += rem.get(s);
+        }
+        const sc = delta + degSum * 0.1;
+        if (sc < bestScore) { bestScore = sc; best = pi; }
+      }
+      if (best < 0) break;
+      done[best] = 1; out.push(q[best]);
+      for (const s of [q[best].vs, q[best].ps]) {
+        if (!s) continue;
+        live.add(s);
+        const cnt = rem.get(s) - 1; rem.set(s, cnt);
+        if (cnt === 0) live.delete(s);
+      }
+    }
+    if (out.length === n) { q.length = 0; for (let i = 0; i < n; i++) q.push(out[i]); }
+  }
+  bipartiteOrderQueue(pcQueue);
   // Kick off boot-time async pipeline pre-warming immediately (overlaps WASM boot & SDS loading before frame 1!).
   if (pcQueue.length || pcRest.length) pcPump();
 
@@ -2611,21 +4022,23 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     }
     @fragment fn fs() -> @location(0) vec4f { return u.color; }
     @fragment fn fs_none() {}` });
-  const RING = 256;
+  const RING = 1024;
   const ring = device.createBuffer({ size: 256 * RING, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   const ringBgl = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
     buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 32 } }] });
   const ringBind = device.createBindGroup({ layout: ringBgl, entries: [{ binding: 0, resource: { buffer: ring, size: 32 } }] });
+  const syncPipes = [], syncMade = key => { if (syncPipes.length < 50) syncPipes.push([Math.round(performance.now()), key]); };
   const clearPipes = new Map();
+  const clearDesc = (cfmt, dfmt, flags) => ({ layout: device.createPipelineLayout({ bindGroupLayouts: [ringBgl] }),
+    vertex: { module: clearMod, entryPoint: 'vs' },
+    fragment: { module: clearMod, entryPoint: cfmt ? 'fs' : 'fs_none', targets: cfmt ? [{ format: cfmt, writeMask: flags & 1 ? GPUColorWrite.ALL : 0 }] : [] },
+    depthStencil: dfmt ? { format: dfmt, depthWriteEnabled: !!(flags & 2), depthCompare: 'always',
+      stencilFront: { compare: 'always', passOp: flags & 4 ? 'replace' : 'keep' }, stencilBack: { compare: 'always', passOp: flags & 4 ? 'replace' : 'keep' },
+      stencilWriteMask: flags & 4 ? 0xff : 0 } : undefined });
   function clearPipe(cfmt, dfmt, flags) {
     const key = `${cfmt}|${dfmt}|${flags & 7}`;
     let p = clearPipes.get(key);
-    if (!p) clearPipes.set(key, p = device.createRenderPipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [ringBgl] }),
-      vertex: { module: clearMod, entryPoint: 'vs' },
-      fragment: { module: clearMod, entryPoint: cfmt ? 'fs' : 'fs_none', targets: cfmt ? [{ format: cfmt, writeMask: flags & 1 ? GPUColorWrite.ALL : 0 }] : [] },
-      depthStencil: dfmt ? { format: dfmt, depthWriteEnabled: !!(flags & 2), depthCompare: 'always',
-        stencilFront: { compare: 'always', passOp: flags & 4 ? 'replace' : 'keep' }, stencilBack: { compare: 'always', passOp: flags & 4 ? 'replace' : 'keep' },
-        stencilWriteMask: flags & 4 ? 0xff : 0 } : undefined }));
+    if (!p) { syncMade(key); clearPipes.set(key, p = device.createRenderPipeline(clearDesc(cfmt, dfmt, flags))); }
     return p;
   }
   const blitMod = device.createShaderModule({ code: `
@@ -2650,15 +4063,20 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } },
     { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'unfilterable-float' } }] });
   const blitPipes = new Map();
+  const blitDesc = (fmt, depth, unf) => ({ layout: device.createPipelineLayout({ bindGroupLayouts: [ringBgl, unf ? blitBglU : blitBgl] }),
+    vertex: { module: blitMod, entryPoint: 'vs' },
+    fragment: { module: blitMod, entryPoint: depth ? 'fs_depth' : 'fs', targets: depth ? [] : [{ format: fmt }] },
+    depthStencil: depth ? { format: fmt, depthWriteEnabled: true, depthCompare: 'always' } : undefined });
   function blitPipe(fmt, depth, unf) {
     const key = `${fmt}|${depth}|${unf}`;
     let p = blitPipes.get(key);
-    if (!p) blitPipes.set(key, p = device.createRenderPipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [ringBgl, unf ? blitBglU : blitBgl] }),
-      vertex: { module: blitMod, entryPoint: 'vs' },
-      fragment: { module: blitMod, entryPoint: depth ? 'fs_depth' : 'fs', targets: depth ? [] : [{ format: fmt }] },
-      depthStencil: depth ? { format: fmt, depthWriteEnabled: true, depthCompare: 'always' } : undefined }));
+    if (!p) { syncMade(key); blitPipes.set(key, p = device.createRenderPipeline(blitDesc(fmt, depth, unf))); }
     return p;
   }
+  // A synchronous pipeline holds every picture while it compiles. The variants play asks for are made ahead, async; one that is not in
+  // this list still compiles at once, so nothing is ever left out, and cacheStats().syncPipes names it.
+  for (const [map, desc, keys] of [[clearPipes, clearDesc, [['bgra8unorm', 'depth24plus-stencil8', 4], ['bgra8unorm', 'depth24plus-stencil8', 6]]], [blitPipes, blitDesc, [['bgra8unorm', false, false]]]])
+    for (const k of keys) device.createRenderPipelineAsync(desc(...k)).then(p => { const key = k.join('|'); if (!map.has(key)) map.set(key, p); }, () => {});
   const linear = device.createSampler({ magFilter: 'linear', minFilter: 'linear' }), nearest = device.createSampler();
 
   // ---- encoder, passes, Storage Draw-Table & Cached GPURenderBundle (MTLIndirectCommandBuffer) ---------------
@@ -2667,7 +4085,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   // Pass state: what the open pass last had set (compared per draw, numbers only).
   const ps_ = { enc: null, preEnc: null, encN: 1, pass: null, rt: null, rtl: 0, ds: null, srgb: 0, rtId: -1, dsId: -1, draws: 0, ringN: 0,
     curPipe: null, curBind: null, uv: -1, up: -1, um: -1, dtBound: false, vpOk: false, scOk: false, ib: null, ibf: 0, nvb: 0,
-    ref: -1, bf: -1, passW: 0, passH: 0 };
+    ref: -1, bf: -1, passW: 0, passH: 0, stencilSurface: null };
   const vbB = new Array(8).fill(null), vbO = new Int32Array(8), vpL = new Float64Array(6), scL = new Int32Array(4), uoffs = new Uint32Array(3);
   const vpRaw = new Uint32Array(6), scRaw = new Uint32Array(4);
   const blendColor = { r: 0, g: 0, b: 0, a: 0 };
@@ -2804,12 +4222,87 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     }
     dtDirtyAny = false;
   }
-  const enc = () => ps_.enc || (ps_.enc = device.createCommandEncoder());
+  const enc = () => { const e = ps_.enc || (ps_.enc = device.createCommandEncoder()); return T.on ? tEnc : e; };
   const preEnc = () => ps_.preEnc || (ps_.preEnc = device.createCommandEncoder());
+  // ---- one step of the game, two pictures (web/midframe.js) ----
+  // Under a cap of 30 the packet of a step is drawn with the constants halfway from the step before, and its encoder calls are kept on a tape.
+  // When that picture is on the screen the tape is played with the step's own constants. Until then (T.on, T.due) nothing the tape names may
+  // change: the arenas (the next packet plays the tape before its upload), versions of rewritten buffers, freed objects. Query results come
+  // from the first picture. The tape holds [code, arguments...]; only the two offsets of the shader constants differ between the pictures.
+  const MF = globalThis.MidFrame && opts.mid !== false && presentMode === 'raf' && !useBundle ? new globalThis.MidFrame(id => midOf[id]) : null, midOf = [];     // pipeline id -> the constants its shaders read
+  const T = { on: false, due: false, n: 0, t: [], dead: [], uv: 0, up: 0, um: 0, rt: null, q: null, w: 0, h: 0, off: 0, rest: 10000, gms: [] };
+  const kill = o => { if (T.on || T.due) T.dead.push(o); else o.destroy(); };
+  const tPass = { p: null,
+    setPipeline(x) { this.p.setPipeline(x); T.t[T.n++] = 1; T.t[T.n++] = x; },
+    setBindGroup(i, g, off, s0, n) {
+      const t = T.t;
+      if (g === ubind) { this.p.setBindGroup(i, g, off, s0, n); t[T.n++] = 2; t[T.n++] = T.uv; t[T.n++] = T.up; t[T.n++] = T.um; }
+      else if (off) { this.p.setBindGroup(i, g, off); t[T.n++] = 3; t[T.n++] = i; t[T.n++] = g; t[T.n++] = off[0]; }
+      else { this.p.setBindGroup(i, g); t[T.n++] = 4; t[T.n++] = i; t[T.n++] = g; }
+    },
+    setVertexBuffer(i, b, o) { this.p.setVertexBuffer(i, b, o); const t = T.t; t[T.n++] = 5; t[T.n++] = i; t[T.n++] = b; t[T.n++] = o; },
+    setIndexBuffer(b, f) { this.p.setIndexBuffer(b, f); const t = T.t; t[T.n++] = 6; t[T.n++] = b; t[T.n++] = f; },
+    drawIndexed(n, i, f, v, k) { this.p.drawIndexed(n, i, f, v, k); const t = T.t; t[T.n++] = 7; t[T.n++] = n; t[T.n++] = i; t[T.n++] = f; t[T.n++] = v; t[T.n++] = k; },
+    draw(n, i = 1, f = 0, k = 0) { this.p.draw(n, i, f, k); const t = T.t; t[T.n++] = 8; t[T.n++] = n; t[T.n++] = i; t[T.n++] = f; t[T.n++] = k; },
+    setViewport(x, y, w, h, a, b) { this.p.setViewport(x, y, w, h, a, b); const t = T.t; t[T.n++] = 9; t[T.n++] = x; t[T.n++] = y; t[T.n++] = w; t[T.n++] = h; t[T.n++] = a; t[T.n++] = b; },
+    setScissorRect(x, y, w, h) { this.p.setScissorRect(x, y, w, h); const t = T.t; t[T.n++] = 10; t[T.n++] = x; t[T.n++] = y; t[T.n++] = w; t[T.n++] = h; },
+    setStencilReference(r) { this.p.setStencilReference(r); T.t[T.n++] = 11; T.t[T.n++] = r; },
+    setBlendConstant(c) { this.p.setBlendConstant(c); T.t[T.n++] = 12; T.t[T.n++] = { r: c.r, g: c.g, b: c.b, a: c.a }; },
+    beginOcclusionQuery(i) { this.p.beginOcclusionQuery(i); }, endOcclusionQuery() { this.p.endOcclusionQuery(); },
+    end() { this.p.end(); T.t[T.n++] = 13; },
+  };
+  const tEnc = {
+    beginRenderPass(d) {
+      const c = { colorAttachments: d.colorAttachments.map(x => ({ ...x })) }; if (d.depthStencilAttachment) c.depthStencilAttachment = { ...d.depthStencilAttachment };
+      T.t[T.n++] = 14; T.t[T.n++] = c; tPass.p = ps_.enc.beginRenderPass(d); return tPass;
+    },
+    copyTextureToTexture(a, b, z) { ps_.enc.copyTextureToTexture(a, b, z); T.t[T.n++] = 15; T.t[T.n++] = a; T.t[T.n++] = b; T.t[T.n++] = z; },
+    copyBufferToBuffer(...x) { ps_.enc.copyBufferToBuffer(...x); }, copyTextureToBuffer(...x) { ps_.enc.copyTextureToBuffer(...x); },
+  };
+  function playTape() {
+    if (!T.due) return;
+    const t = T.t, end = T.n, e = enc(); let p = null;
+    for (let i = 0; i < end;) switch (t[i]) {
+      case 1: p.setPipeline(t[i + 1]); i += 2; break;
+      case 2: uoffs[0] = t[i + 1]; uoffs[1] = t[i + 2]; uoffs[2] = t[i + 3]; p.setBindGroup(0, ubind, uoffs, 0, 3); i += 4; break;
+      case 3: p.setBindGroup(t[i + 1], t[i + 2], [t[i + 3]]); i += 4; break;
+      case 4: p.setBindGroup(t[i + 1], t[i + 2]); i += 3; break;
+      case 5: p.setVertexBuffer(t[i + 1], t[i + 2], t[i + 3]); i += 4; break;
+      case 6: p.setIndexBuffer(t[i + 1], t[i + 2]); i += 3; break;
+      case 7: p.drawIndexed(t[i + 1], t[i + 2], t[i + 3], t[i + 4], t[i + 5]); i += 6; break;
+      case 8: p.draw(t[i + 1], t[i + 2], t[i + 3], t[i + 4]); i += 5; break;
+      case 9: p.setViewport(t[i + 1], t[i + 2], t[i + 3], t[i + 4], t[i + 5], t[i + 6]); i += 7; break;
+      case 10: p.setScissorRect(t[i + 1], t[i + 2], t[i + 3], t[i + 4]); i += 5; break;
+      case 11: p.setStencilReference(t[i + 1]); i += 2; break;
+      case 12: p.setBlendConstant(t[i + 1]); i += 2; break;
+      case 13: p.end(); i++; break;
+      case 14: p = e.beginRenderPass(t[i + 1]); i += 2; break;
+      case 15: e.copyTextureToTexture(t[i + 1], t[i + 2], t[i + 3]); i += 4; break;
+      default: throw new Error('tape: code ' + t[i]);
+    }
+    e.copyTextureToTexture({ texture: T.rt }, { texture: T.q.tex }, [T.w, T.h]);
+    dropTape();
+  }
+  // The end of a step drawn twice: what was kept for the tape may change again.
+  function dropTape() {
+    T.on = T.due = false; T.t.length = 0; T.n = 0; T.rt = T.q = null;
+    flushEnc(); for (const o of T.dead) o.destroy(); T.dead.length = 0;
+  }
+  // Is this step drawn twice? Only under a cap that leaves a refresh free, in play, when the halfway picture can still make its refresh.
+  function midStep(h, f32, s, end) {
+    if (!MF) return false;
+    if (!(step > 1.5 * period) || lost || gov?.noMid) { MF.reset(); return false; }     // no room on the processor: not even the comparing
+    const ok = MF.next(h, f32, h[s] >>> 2, end, h[s + 6], h[s + 7]);
+    if (!ok || gating || firstFrame || opts.mid === 'pair') return false;
+    const n = Math.round(step / period);
+    if (!shownQ.length && rafSince >= n - (n >> 1)) { cumStats.midLate = (cumStats.midLate || 0) + 1; return false; }
+    return performance.now() >= T.off;
+  }
   function endPass() {
     if (!ps_.pass) return;
     ps_.pass.end();
     ps_.pass = null; ps_.rt = null; ps_.ds = null; ps_.rtId = ps_.dsId = -1; ps_.curPipe = null; ps_.curBind = null; ps_.uv = -1; ps_.dtBound = false;
+    ps_.stencilSurface = null;
     ps_.vpOk = ps_.scOk = false; ps_.ib = null; ps_.nvb = 0; vbB.fill(null); ps_.ref = -1; ps_.bf = -1;
   }
   function flushEnc() {
@@ -2818,20 +4311,27 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     if (blobStageOff > 0) { cumStats.wbBlob += blobStageOff; cumStats.wbBlobFlushes++; qWriteBuf(blobStage, 0, cpuBlobStage, 0, blobStageOff); blobStageOff = 0; }
     if (ps_.enc) resolveQueries();
     flushDtDescs();
-    if (ps_.preEnc && ps_.enc) device.queue.submit([ps_.preEnc.finish(), ps_.enc.finish()]);
+    // Split preEnc and enc into separate submits on compat / Qualcomm / Mali Dawn drivers (OUTLAST-RE 5348b37).
+    if (splitPreSubmit) {
+      if (ps_.preEnc) device.queue.submit([ps_.preEnc.finish()]);
+      if (ps_.enc) device.queue.submit([ps_.enc.finish()]);
+    } else if (ps_.preEnc && ps_.enc) device.queue.submit([ps_.preEnc.finish(), ps_.enc.finish()]);
     else if (ps_.preEnc) device.queue.submit([ps_.preEnc.finish()]);
     else device.queue.submit([ps_.enc.finish()]);
+    while (etcDying.length) etcDying.pop().destroy();
+    etcUsed = 0;
     // Ask for the query results of this submit now, not at the end of the packet.
-    for (const m of qMaps) m.ready ||= m.mb.mapAsync(GPUMapMode.READ).then(() => true, () => false);
+    for (const m of qMaps) m.ready ||= onLoss.wait(m.mb.mapAsync(GPUMapMode.READ).then(() => true, () => false));
     // Retired versions can still be read by both the pre-encoder and recorded draws.
     // Destroy excess buffers only after their command buffers have been submitted.
-    while (pool.length > POOL_MAX_COUNT || poolBytes > POOL_MAX_BYTES) {
+    const keep = T.on || T.due;                  // the tape still names them
+    while (!keep && (pool.length > POOL_MAX_COUNT || poolBytes > POOL_MAX_BYTES)) {
       const ev = pool.shift();
       poolBytes -= ev.size;
       ev.buf.destroy();
       destroyedBuffers++;
     }
-    ps_.preEnc = null; ps_.enc = null; ps_.encN++; ps_.ringN = 0;
+    ps_.preEnc = null; ps_.enc = null; if (!keep) { ps_.encN++; ps_.ringN = 0; }
     while (deferredFreeBlocks.length) freeBlockBit(deferredFreeBlocks.pop());
   }
   // D3D9 lets a depth surface be larger than the render target (the game leaves the screen depth bound while drawing
@@ -2849,7 +4349,8 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   }
   // Verify mathematically that a 2-triangle (6-index/vertex) opaque quad covers 100% of [0..rtW]x[0..rtH] in NDC.
   function isDrawFullCover(h, f32, u8, a, pe, rtW, rtH, vtxBase) {
-    if (!pe || !pe.fullOpaque || (!pe.vsNdc && !pe.vsQuad2d)) return false;
+    // A pending pipeline skips its draw. Keep the color that the quad would have replaced.
+    if (!pe?.p || !pe.fullOpaque || (!pe.vsNdc && !pe.vsQuad2d)) return false;
     if (h[a + X_COUNT] !== 6 || h[a + X_NINST] > 1) return false;
     if (h[a + X_VP] !== 0 || h[a + X_VP + 1] !== 0 || h[a + X_VP + 2] < rtW || h[a + X_VP + 3] < rtH) return false;
     if (h[a + X_SC] !== 0 || h[a + X_SC + 1] !== 0 || h[a + X_SC + 2] < rtW || h[a + X_SC + 3] < rtH) return false;
@@ -2940,6 +4441,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const pktDropDs = new Set();
   const pktDeadDraws = new Set();
   const pktClearLoad = new Set();
+  const pktNoSten = new Set();     // passes (by their first draw) without stencil draws or clears
   const pktSwapBlits = new Set();
   const evType = new Uint8Array(4096), evFlags = new Uint8Array(4096);
   const evA = new Int32Array(4096), evB = new Int32Array(4096), evC = new Int32Array(4096), evD = new Int32Array(4096);
@@ -2967,13 +4469,13 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     pktDiscards.clear();
     pktDropDs.clear();
     pktDeadDraws.clear();
-    pktClearLoad.clear();
+    pktClearLoad.clear(); pktNoSten.clear();
     pktSwapBlits.clear();
     // Phase 0: identify contiguous render passes on (rtId, dsId, rtl, srgb) where NO draw uses DS and NO query runs (phantom DS!).
     let qDepth = 0;
     {
       let grpStart = -1, grpRt = -1, grpDs = -1, grpRtl = 0, grpSrgb = 0, grpDropOk = false;
-      const grpOffs = [];
+      const grpOffs = [], touchedPipes = new Set();
       const flushGrp = () => {
         if (grpDropOk && grpOffs.length) {
           for (let k = 0; k < grpOffs.length; k++) pktDropDs.add(grpOffs[k]);
@@ -2983,12 +4485,14 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       for (let i = start; i < end;) {
         const op = h[i] & 255, a = i + 1;
         i = a + (h[i] >>> 8);
-        if (op === GPU_QUERY) {
+        if (op === GPU_PIPE || op === GPU_UNPIPE) {
+          touchedPipes.add(h[a]);
+        } else if (op === GPU_QUERY) {
           if (h[a + 2] === 1) qDepth++; else if (h[a + 2] === 2 && qDepth > 0) qDepth--;
           grpDropOk = false; // queries share the open render pass: never split a queried pass by dropping DS between queries!
         } else if (op === GPU_DRAW) {
           const rtId = h[a + X_RT], dsId = h[a + X_DS], rtl = h[a + X_RTL], srgb = h[a + X_SRGB];
-          const pe = pipeArr[h[a + X_PIPE]];
+          const pid = h[a + X_PIPE], pe = touchedPipes.has(pid) ? null : pipeArr[pid];
           if (grpStart < 0 || rtId !== grpRt || dsId !== grpDs || rtl !== grpRtl || srgb !== grpSrgb) {
             flushGrp();
             grpStart = a; grpRt = rtId; grpDs = dsId; grpRtl = rtl; grpSrgb = srgb;
@@ -3006,15 +4510,17 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       flushGrp();
     }
     // Phase 1: build pass/event stream with effective dsId (after phantom-DS stripping, adjacent same-RT passes coalesce!).
-    let ne = 0, ns = 0, nd = 0, curPass = -1, pRt = -1, pRtl = 0, pDs = -1, pSrgb = 0;
+    let ne = 0, ns = 0, nd = 0, curPass = -1, pRt = -1, pRtl = 0, pDs = -1, pSrgb = 0, openRt = 0, openRtl = 0, openDs = 0;
     qDepth = 0;
-    const newBinds = new Map();
+    const newBinds = new Map(), touchedPipes1 = new Set();
     for (let i = start; i < end && ne < 4094;) {
       const op = h[i] & 255, a = i + 1;
       i = a + (h[i] >>> 8);
-      if (op === GPU_DRAW) {
+      if (op === GPU_PIPE || op === GPU_UNPIPE) {
+        touchedPipes1.add(h[a]);
+      } else if (op === GPU_DRAW) {
         const rtId = h[a + X_RT], dropDs = pktDropDs.has(a), dsId = dropDs ? 0 : h[a + X_DS], rtl = h[a + X_RTL], srgb = h[a + X_SRGB];
-        const pe = pipeArr[h[a + X_PIPE]];
+        const pid = h[a + X_PIPE], pe = touchedPipes1.has(pid) ? null : pipeArr[pid];
         const rt = rtId ? resA[rtId] : null;
         if (curPass < 0 || rtId !== pRt || dsId !== pDs || rtl !== pRtl || srgb !== pSrgb) {
           curPass = ne++;
@@ -3023,16 +4529,16 @@ async function openGpu(M, canvas, report, onFirst, opts) {
           evDsKey[curPass] = dsKeyOf(dsId, rt, rtl);
           // evFlags bits: 1=usesSten, 2=tainted(must store), 4=writesColor, 8=hasQuery, 16=fullCoverFirstDraw
           let fl = 0;
-          if (pe && pe.sten) fl |= 1;
+          if (!pe || pe.sten) fl |= 1;
           if (!pe || (pe.cwrite & 15) !== 0) fl |= 4;
           if (qDepth > 0) fl |= 8;
           if (hasFc && rt && rt.tex && rtl === 0 && isDrawFullCover(h, f32, u8, a, pe, rt.w, rt.h, curVtxBase)) fl |= 16;
           evFlags[curPass] = fl;
           evSampStart[curPass] = ns; evSampEnd[curPass] = ns;
           evDrawsStart[curPass] = nd; evDrawsEnd[curPass] = nd;
-          pRt = rtId; pDs = dsId; pRtl = rtl; pSrgb = srgb;
+          pRt = openRt = rtId; pDs = openDs = dsId; pRtl = openRtl = rtl; pSrgb = srgb;
         } else {
-          if (pe && pe.sten) evFlags[curPass] |= 1;
+          if (!pe || pe.sten) evFlags[curPass] |= 1;
           if (!pe || (pe.cwrite & 15) !== 0) evFlags[curPass] |= 4;
           if (qDepth > 0) evFlags[curPass] |= 8;
         }
@@ -3060,7 +4566,12 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         const effW = doC ? rw : (ds ? ds.w : 0), effH = doC ? rh : (ds ? ds.h : 0);
         const fullC = doC && lvl === 0 && x0 === 0 && y0 === 0 && x1 >= rt.w && y1 >= rt.h;
         const fullD = (flags & 6) && ds && x0 === 0 && y0 === 0 && x1 >= effW && y1 >= effH;
-        if (fullC || fullD) {
+        // clear() draws a clear of what the open pass draws to inside that pass. The pass then holds the cleared values the next one loads,
+        // so its attachments are not dead. They were dropped, and an iPhone read old stencil: the shadow under a car also fell on its trunk (2026-12-29).
+        const inPass = (doC && rtId === openRt && lvl === openRtl) || ((flags & 6) && dsId && dsId === openDs);
+        if (inPass) {
+          if (curPass >= 0) evFlags[curPass] |= (flags & 4) && dsId && dsId === openDs ? 3 : 2;
+        } else if (fullC || fullD) {
           const e = ne++;
           evType[e] = 2; // full clear
           evA[e] = fullC ? rtId : 0; evB[e] = fullD ? dsId : 0;
@@ -3084,12 +4595,12 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         evType[e] = 3; // blit
         evA[e] = sId; evB[e] = fullD ? dId : 0; evC[e] = a;
         evFlags[e] = ((d && d.depth) ? 2 : 1) | (canSwap ? 8 : 0);
-        curPass = -1;
+        curPass = -1;                      // openRt/openDs stay: blit() skips a repeated copy without ending the pass
       } else if (op === GPU_PRESENT || op === GPU_READ) {
         const e = ne++;
         evType[e] = 4; // read/present
         evA[e] = h[a];
-        curPass = -1;
+        curPass = -1; openRt = openDs = 0;
       } else if (op === GPU_FREE) {
         const e = ne++;
         evType[e] = 5; // free
@@ -3137,6 +4648,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         if ((f & 4) && dsk) liveSten.set(dsk, 0);
       } else if (t === 1) { // render pass
         const rtId = evB[e], dsId = evC[e], rtl = evD[e], f = evFlags[e], dsk = evDsKey[e];
+        if (!(f & 1)) pktNoSten.add(evA[e]);
         // Dead pass elision: no color writes, no stencil, no query, not tainted, and depth is dead after this pass!
         if (!(f & (1 | 2 | 4 | 8)) && (!dsk || liveDepth.get(dsk) === 0)) {
           for (let k = evDrawsStart[e]; k < evDrawsEnd[e]; k++) pktDeadDraws.add(evDrawOffs[k]);
@@ -3185,6 +4697,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     const cKey = hasC ? rtl : 0;
     const c = hasC && rt.clear.size ? rt.clear.get(cKey) : undefined;
     const own = ds && hasC && (lvlW(rt, rtl) !== ds.w || lvlH(rt, rtl) !== ds.h) ? sizedDepth(ds, lvlW(rt, rtl), lvlH(rt, rtl)) : null;
+    ps_.stencilSurface = own || ds;
     const z = own ? own.clear : (ds && ds.clear.size ? ds.clear.get(0) : undefined);
     const dm = (!suppressPassDiscard && cmdOff !== undefined && pktDiscards.size) ? (pktDiscards.get(cmdOff) || 0) : 0;
     const fullCovClear = !c && cmdOff !== undefined && pktClearLoad.has(cmdOff);
@@ -3192,12 +4705,12 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       _cAtt.view = targetView(rt, rtl, srgb);
       _cAtt.loadOp = (c || fullCovClear) ? 'clear' : 'load';
       _cAtt.clearValue = c || { r: 0, g: 0, b: 0, a: 1 };
-      const dC = (dm & 1) !== 0 && rtl === 0;
+      const dC = (dm & 1) !== 0 && rtl === 0 && !(rnGfxPerf && rt && rt.id === RN_SSAO_TMP);
       _cAtt.storeOp = dC ? 'discard' : 'store';
       if (dC) cumStats.discardColor++;
     }
     if (ds) {
-      const stObj = own || ds;
+      const stObj = ps_.stencilSurface;
       _dAtt.view = own ? own.view : targetView(ds, 0, 0);
       _dAtt.depthLoadOp = own?.fresh || (z && z.z !== undefined) ? 'clear' : 'load';
       _dAtt.depthClearValue = z?.z ?? 1;
@@ -3207,7 +4720,8 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       const sDead = !stObj.stencilLive && !hasStenClear;
       _dAtt.stencilLoadOp = own?.fresh || hasStenClear || sDead ? 'clear' : 'load';
       _dAtt.stencilClearValue = z?.s ?? 0;
-      const dS = sDead || (dm & 4) !== 0;
+      // Stencil draws and in-pass clears can both write values the next pass reads.
+      const dS = (sDead && pktNoSten.has(cmdOff)) || (dm & 4) !== 0;
       _dAtt.stencilStoreOp = dS ? 'discard' : 'store';
       if (dS) stObj.stencilLive = false;
       else if (hasStenClear) stObj.stencilLive = true;
@@ -3241,7 +4755,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const argb = v => ({ r: (v >>> 16 & 255) / 255, g: (v >>> 8 & 255) / 255, b: (v & 255) / 255, a: (v >>> 24) / 255 });
   const ringData = new Float32Array(8);
   function ringSlot5(v0, v1, v2, v3, v4) {
-    if (ps_.ringN === RING) { flushEnc(); }
+    if (ps_.ringN === RING) { flushEnc(); if (ps_.ringN) { ps_.ringN = 0; note('tapering', 'more clears and copies in one step than the ring holds'); } }
     ringData[0] = v0; ringData[1] = v1; ringData[2] = v2; ringData[3] = v3; ringData[4] = v4; ringData[5] = 0; ringData[6] = 0; ringData[7] = 0;
     const off = 256 * ps_.ringN++;
     device.queue.writeBuffer(ring, off, ringData);
@@ -3292,7 +4806,11 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     pass.setPipeline(clearPipe(hasC ? targetFmt(pr, ps_.srgb) : null, pd ? pd.fmt : null, (doC ? 1 : 0) | (doZ ? 2 : 0) | (doS ? 4 : 0)));
     ps_.curPipe = null; ps_.uv = -1; ps_.dtBound = false;
     pass.setBindGroup(0, ringBind, [off]);
-    if (doS) { pass.setStencilReference(h[a + 5] & 255); ps_.ref = -1; }
+    if (doS) {
+      pass.setStencilReference(h[a + 5] & 255);
+      ps_.ref = -1;
+      ps_.stencilSurface.stencilLive = true;
+    }
     pass.setViewport(0, 0, W, H, 0, 1); ps_.vpOk = false;
     const sx0 = Math.min(x0, W), sy0 = Math.min(y0, H);
     pass.setScissorRect(sx0, sy0, Math.max(0, Math.min(x1, W) - sx0), Math.max(0, Math.min(y1, H) - sy0)); ps_.scOk = false;
@@ -3303,7 +4821,19 @@ async function openGpu(M, canvas, report, onFirst, opts) {
 
   // ---- draws (Storage Draw-Table + Content-Defined-Chunked Cached GPURenderBundle) ---------------------------
   let emptyBind = null;
-  const getEmptyBind = () => emptyBind || (emptyBind = { bg: device.createBindGroup({ layout: texBgl([0, 0, 0, 0, 0]), entries: [] }), imgs: [], mark: -1, uid: nextUid++ });
+  // A draw whose bind group does not fit its pipeline is left out. WebGPU would refuse the whole command buffer, or keep a
+  // render bundle that fails every frame after: on main1224s 8 of 97 players who got a picture logged it, one for 40 minutes
+  // (522,258 errors). The cause we know (a deferred compile taken by a recycled pipeline id) is fixed in makePipe; this says
+  // so if another is left, with the two sets of stage kinds (rum gpu.misfit).
+  function misfit(pe, be) {
+    cumStats.misfit = (cumStats.misfit || 0) + 1;
+    pk.skipped++;
+    const kind = l => [...texBgls].find(e => e[1] === l)?.[0] ?? '?';
+    if (cumStats.misfit <= 3) report(`gpu.js: draw left out, its textures [${kind(be.bgl)}] do not fit its pipeline [${kind(pe.bgl)}]`);
+    globalThis.rnRumMisfit?.(`bind ${kind(be.bgl)} pipe ${kind(pe.bgl)}`);
+  }
+  const getEmptyBind = () => emptyBind || (emptyBind = { bg: device.createBindGroup({ layout: texBgl(NOTEX), entries: [] }), bgl: texBgl(NOTEX), layoutK: NOTEX,
+    imgs: [], tids: null, rtTids: null, mark: -1, uid: nextUid++, evicted: false, stageMask: 0, stageWords: null, subTid: 0, subView: null, byBgl: null, ringVariants: null });
   function applyVpSc(pass, h, f32, a) {
     const vp0 = h[a + X_VP], vp1 = h[a + X_VP + 1], vp2 = h[a + X_VP + 2], vp3 = h[a + X_VP + 3], vp4 = h[a + X_VP + 4], vp5 = h[a + X_VP + 5];
     if (!ps_.vpOk || vp0 !== vpRaw[0] || vp1 !== vpRaw[1] || vp2 !== vpRaw[2] || vp3 !== vpRaw[3] || vp4 !== vpRaw[4] || vp5 !== vpRaw[5]) {
@@ -3332,9 +4862,10 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   function draw(h, f32, a) {
     if (pktDeadDraws.has(a)) return;
     const pe = pipeArr[h[a + X_PIPE]];
+    if (pe && pe.scn !== scNo) scDrawn(pe);
     if (!pe || !pe.p) { pk.skipped++; cumStats.skipped++; if (pe && pe.late) { pk.lateSkip++; cumStats.lateSkip = (cumStats.lateSkip || 0) + 1; if (!ps_.steady) cumStats.lateSkipRare = (cumStats.lateSkipRare || 0) + 1; } if (!pe) note('nopipe', 'a draw names a pipeline id the renderer does not have'); return; }
     if (pe.uDiscard && semEvalUniformDiscard(pe.uDiscard, h, f32, curUniBase, h[a + X_UP], pe.useDt)) return;
-    const n = h[a + X_COUNT];
+    let n = h[a + X_COUNT];
     let ninst = Math.max(1, h[a + X_NINST]);
     if (pe.useDt && dtDirectCur + ninst > DT_DIRECT_MAX) flushEnc();
     // the bind group, and the images it samples: pending clears land first, writes after this encoder wait for it
@@ -3350,7 +4881,10 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         be.mark = ps_.encN * 65536 + (clearEpoch & 65535);
       }
     }
-    const dropDs = pktDropDs.has(a);
+    be = bindForPipe(be || getEmptyBind(), pe);
+    if (pe.bgl && be.bgl !== pe.bgl) { misfit(pe, be); return; }
+    const noDsP = pktDropDs.has(a) ? getNoDsPipe(pe) : null;
+    const dropDs = !!noDsP;
     const rtId = h[a + X_RT], dsId = dropDs ? 0 : h[a + X_DS], rtl = h[a + X_RTL], srgb = h[a + X_SRGB];
     const q = qOpen.length ? qOpen[qOpen.length - 1] : null;
     if (!ps_.pass || rtId !== ps_.rtId || dsId !== ps_.dsId || rtl !== ps_.rtl || srgb !== ps_.srgb) {
@@ -3359,7 +4893,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       openPass(rt, rtl, ds, srgb, a);
       ps_.rtId = rtId; ps_.dsId = dsId;
     }
-    if (pe.sten && ps_.ds) ps_.ds.stencilLive = true;
+    if (pe.sten && ps_.stencilSurface) ps_.stencilSurface.stencilLive = true;
     // vertex and index buffers, before anything is set (a missing one skips the draw)
     const order = pe.order, smask = h[a + X_SMASK];
     if (pe.s1 >= 0 && smask === pe.s1mask) {
@@ -3382,8 +4916,25 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       if (id) { const b = bufsA[id]; if (!b) { pk.skipped++; return; } b.used = ps_.encN; ib = b.buf; }
       else ib = ibuf;
     }
+    // D3D9 lets a draw read past the end of its index or vertex buffer (zeros, i.e. degenerate triangles). WebGPU refuses it and
+    // drops the whole command buffer: one such draw in 882 blanked the screen. Draw the part that exists.
+    let room = n;
+    if (ifmt) {
+      const w = ifmt === 1 ? 2 : 4;
+      room = Math.floor(ib.size / w) - h[a + X_IOFF] / w - h[a + X_FIRST];
+      for (let i = 0; i < order.length; i++) if (vbTo[i] > vbT[i].size) room = 0;
+    } else if (pe.istr) for (let i = 0; i < order.length; i++) {
+      const st = -pe.istr[i];
+      if (st > 0) room = Math.min(room, Math.ceil((vbT[i].size - vbTo[i]) / st) - h[a + X_FIRST]);   // the last vertex may be cut short
+    }
+    if (room < n) {
+      cumStats.rangeClamp = (cumStats.rangeClamp || 0) + 1;
+      note('range', `a draw reads past its ${ifmt ? 'index' : 'vertex'} buffer (${n} asked, ${room} there): clamped`);
+      if (room <= 0) { pk.skipped++; return; }
+      n = room;
+    }
     const pass = ps_.pass;
-    const drawPipeObj = dropDs ? getNoDsPipe(pe) : pe.p;
+    const drawPipeObj = dropDs ? noDsP : pe.p;
     if (drawPipeObj !== ps_.curPipe) { pass.setPipeline(drawPipeObj); ps_.curPipe = drawPipeObj; }
     applyVpSc(pass, h, f32, a);
     if (pe.sten && ps_.ref !== (h[a + X_SREF] & 255)) { ps_.ref = h[a + X_SREF] & 255; pass.setStencilReference(ps_.ref); }
@@ -3392,13 +4943,17 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       blendColor.r = (v >>> 16 & 255) / 255; blendColor.g = (v >>> 8 & 255) / 255; blendColor.b = (v & 255) / 255; blendColor.a = (v >>> 24) / 255;
       pass.setBlendConstant(blendColor);
     }
-    const uv = h[a + X_UV], up = h[a + X_UP], um = h[a + X_UM];
+    let uv = h[a + X_UV], up = h[a + X_UP], moved = false; const um = h[a + X_UM];
+    if (T.on) {
+      moved = uv !== T.uv || up !== T.up || um !== T.um; T.uv = uv; T.up = up; T.um = um;
+      const k = MF.at[a - MF.a0] - 1; if (k >= 0) { uv = MF.uv[k]; up = MF.up[k]; }
+    }
     let firstInst = 0;
     if (pe.useDt) {
       firstInst = dtDirectCur;
       for (let k = 0; k < ninst; k++) writeDtSlot(dtDirectCur++, h, uv, up, um);
       if (!ps_.dtBound) { pass.setBindGroup(0, dtBind); ps_.dtBound = true; ps_.uv = -1; }
-    } else if (uv !== ps_.uv || up !== ps_.up || um !== ps_.um) {
+    } else if (moved || uv !== ps_.uv || up !== ps_.up || um !== ps_.um) {
       uoffs[0] = uv; uoffs[1] = up; uoffs[2] = um;
       pass.setBindGroup(0, ubind, uoffs, 0, 3);
       ps_.uv = uv; ps_.up = up; ps_.um = um; ps_.dtBound = false;
@@ -3411,7 +4966,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     if (pe.instanced && pe.istr) {
       for (let i = 0; i < order.length; i++) {
         const st = pe.istr[i];
-        if (!st) continue;
+        if (st <= 0) continue;
         const fit = Math.floor((vbT[i].size - vbTo[i]) / st);
         if (fit < ninst) { ninst = fit; pk.instClamp = (pk.instClamp || 0) + 1; }
       }
@@ -3468,7 +5023,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       const a = runA[k], pe = runPe[k], be = runBe[k], nvb = runNvb[k], vbBase = k << 3;
       const slot = dtDirectCur++;
       writeDtSlot(slot, h, h[a + X_UV], h[a + X_UP], h[a + X_UM]);
-      const pipeObj = pktDropDs.has(a) ? getNoDsPipe(pe) : pe.p;
+      const pipeObj = (pktDropDs.has(a) && getNoDsPipe(pe)) || pe.p;
       if (pipeObj !== ps_.curPipe) { pass.setPipeline(pipeObj); ps_.curPipe = pipeObj; }
       if (be !== ps_.curBind) { pass.setBindGroup(1, be.bg); ps_.curBind = be; }
       if (nvb === 1) {
@@ -3497,9 +5052,10 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   function drawRun(h, f32, a0, iNext, end) {
     if (pktDeadDraws.has(a0)) return iNext;
     let pe = pipeArr[h[a0 + X_PIPE]];
+    if (pe && pe.scn !== scNo) scDrawn(pe);
     if (!pe || !pe.p || !pe.useDt || h[a0 + X_NINST] > 1) { draw(h, f32, a0); return iNext; }
     if (pe.uDiscard && semEvalUniformDiscard(pe.uDiscard, h, f32, curUniBase, h[a0 + X_UP], true)) return iNext;
-    const dropDs0 = pktDropDs.has(a0);
+    const dropDs0 = pktDropDs.has(a0) && !!getNoDsPipe(pe);
     const rtId = h[a0 + X_RT], dsId = dropDs0 ? 0 : h[a0 + X_DS], rtl = h[a0 + X_RTL], srgb = h[a0 + X_SRGB];
     const rt = rtId ? resA[rtId] : null, ds = dsId ? resA[dsId] : null;
     if (!rt && !ds) { pk.skipped++; return iNext; }
@@ -3516,8 +5072,9 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         a = curI + 1;
         if (pktDeadDraws.has(a)) { curI = a + (h[curI] >>> 8); continue; }
         pe = pipeArr[h[a + X_PIPE]];
+        if (pe && pe.scn !== scNo) scDrawn(pe);
         if (!pe || !pe.p || !pe.useDt || h[a + X_NINST] > 1) break;
-        const dropDsA = pktDropDs.has(a);
+        const dropDsA = pktDropDs.has(a) && !!getNoDsPipe(pe);
         if (dropDsA !== dropDs0) break;
         if (h[a + X_RT] !== rtId || (dropDsA ? 0 : h[a + X_DS]) !== dsId || h[a + X_RTL] !== rtl || h[a + X_SRGB] !== srgb) break;
         if (h[a + X_VP] !== vp0 || h[a + X_VP + 1] !== vp1 || h[a + X_VP + 2] !== vp2 || h[a + X_VP + 3] !== vp3 || h[a + X_VP + 4] !== vp4 || h[a + X_VP + 5] !== vp5) break;
@@ -3538,9 +5095,11 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         else if (bf !== runBf) break;
       }
       const bid = pe.emptyBinds ? 0 : h[a + X_BINDS];
-      const be = bid ? bindArr[bid] : getEmptyBind();
-      if (!be) break;
-      if (be.evicted) rebuildBind(be);
+      const baseBe = bid ? bindArr[bid] : getEmptyBind();
+      if (!baseBe) break;
+      if (baseBe.evicted) rebuildBind(baseBe);
+      const be = bindForPipe(baseBe, pe);
+      if (pe.bgl && be.bgl !== pe.bgl) break;          // draw() reports it
       const order = pe.order, nvb = order.length, smask = h[a + X_SMASK], vbBase = runLen << 3;
       let ok = true, usesArena = 0;
       if (pe.s1 >= 0 && smask === pe.s1mask) {
@@ -3548,6 +5107,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         if (id) {
           const b = bufsA[id];
           if (!b) ok = false;
+          else if (h[a + X_STREAM + 1] > b.size) ok = false;      // out of range: draw() clamps it
           else { b.used = encN; if (b.dyn) usesArena = 1; runVb[vbBase] = b.buf; runVbUid[vbBase] = b.uid; runVbOff[vbBase] = h[a + X_STREAM + 1]; }
         } else { usesArena = 1; runVb[vbBase] = vbuf; runVbUid[vbBase] = vbufUid; runVbOff[vbBase] = h[a + X_STREAM + 1]; }
       } else {
@@ -3555,20 +5115,27 @@ async function openGpu(M, canvas, report, onFirst, opts) {
           const s = order[j], off = a + X_STREAM + 2 * popc(smask & ((1 << s) - 1)), id = h[off];
           if (id) {
             const b = bufsA[id];
-            if (!b) { ok = false; break; }
+            if (!b || h[off + 1] > b.size) { ok = false; break; }
             b.used = encN; if (b.dyn) usesArena = 1; runVb[vbBase + j] = b.buf; runVbUid[vbBase + j] = b.uid; runVbOff[vbBase + j] = h[off + 1];
           } else { usesArena = 1; runVb[vbBase + j] = vbuf; runVbUid[vbBase + j] = vbufUid; runVbOff[vbBase + j] = h[off + 1]; }
         }
       }
       if (!ok) break;
       const ifmt = h[a + X_IFMT];
-      let ib = null, ibUid = 0, first = h[a + X_FIRST], baseV = 0;
+      let ib = null, ibUid = 0, first = h[a + X_FIRST], baseV = 0, ibSize = icap;
       if (ifmt) {
         const id = h[a + X_IB];
-        if (id) { const b = bufsA[id]; if (!b) break; b.used = encN; if (b.dyn) usesArena = 1; ib = b.buf; ibUid = b.uid; }
+        if (id) { const b = bufsA[id]; if (!b) break; b.used = encN; if (b.dyn) usesArena = 1; ib = b.buf; ibUid = b.uid; ibSize = b.size; }
         else { usesArena = 1; ib = ibuf; ibUid = ibufUid; }
         first = h[a + X_IOFF] / (ifmt === 1 ? 2 : 4) + first;
         baseV = h[a + X_BASEV] | 0;
+        if ((first + h[a + X_COUNT]) * (ifmt === 1 ? 2 : 4) > ibSize) break;       // out of range: draw() clamps it
+      } else if (pe.istr) {
+        for (let j = 0; ok && j < nvb; j++) {
+          const st = -pe.istr[j];
+          if (st > 0 && first + h[a + X_COUNT] > Math.ceil((runVb[vbBase + j].size - runVbOff[vbBase + j]) / st)) ok = false;
+        }
+        if (!ok) break;
       }
       if (be.imgs.length && be.mark !== mark) toSettle.push(be);
       const count = h[a + X_COUNT];
@@ -3607,7 +5174,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     }
     let pass = ps_.pass;
     applyVpSc(pass, h, f32, a0);
-    if (needSten && ps_.ds) ps_.ds.stencilLive = true;
+    if (needSten && ps_.stencilSurface) ps_.stencilSurface.stencilLive = true;
     if (needSten && ps_.ref !== runSref) { ps_.ref = runSref; pass.setStencilReference(runSref); }
     if (needBlend && ps_.bf !== runBf) {
       ps_.bf = runBf;
@@ -3804,7 +5371,6 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   catch (e) { note('noqset', 'occlusion QuerySet unavailable: reporting queries as visible (' + (e?.message || e) + ')'); }
   let qN = 0, qResolved = 0, qOpen = [], qChain = Promise.resolve(), qInFlight = 0, readsInFlight = 0;
   const qById = new Map();
-  const qPending = [];       // {q, kind}: ends of this packet, in command order
   const qBufPool = [];       // recycled {rb, mb, cap} pairs (unmapped and idle)
   const qCounts = new Uint32Array(QMAX);
   function acquireQBufs(count) {
@@ -3829,16 +5395,6 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     qMaps.push({ first, count, mb: pair.mb, rb: pair.rb, cap: pair.cap });
   }
   let qMaps = [];
-  const writeGuest32 = (ptr, v) => {
-    views();
-    if (ptr && ptr % 4 === 0 && ptr + 4 <= M.HEAPU8.length) {
-      if (typeof SharedArrayBuffer !== 'undefined' && M.HEAPU32.buffer instanceof SharedArrayBuffer) {
-        Atomics.store(M.HEAPU32, ptr >>> 2, v >>> 0);
-      } else {
-        M.HEAPU32[ptr >>> 2] = v >>> 0;
-      }
-    } else note('qptr', `query result pointer ${ptr} outside the heap (replay dump?)`);
-  };
   const bumpQueries = () => { if (lost) return; Atomics.add(M.HEAP32, box + B_QUERIES, 1); ringNotify(M.HEAP32, box, B_QUERIES); };
   // At the end of a packet: kick off mapAsync immediately (pipelined across frames), then write back results in order.
   function finishQueries() {
@@ -3849,12 +5405,23 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     // flushEnc started each mapAsync right after its submit, so readback overlaps the next frame instead of serializing behind qChain.
     const mapProms = maps.map(m => m.ready);
     // Only allocate an onSubmittedWorkDone fence when there are no readback buffers (event-only queries).
-    const done = maps.length ? null : device.queue.onSubmittedWorkDone();
+    const done = maps.length ? null : onLoss.wait(device.queue.onSubmittedWorkDone().then(() => true, () => false));
+    if (ends.length) qLiveEnds.add(ends);
     qInFlight++;
     qChain = qChain.then(async () => {
       // WebGPU occlusion queries are boolean-only on backends like Apple Metal (0 or 1, never a pixel count);
       // D3D9 games with a pixel visibility threshold treat 1 as occluded, so map boolean 1 to a representative count.
       const mapped = await Promise.all(mapProms);
+      if (lost) {
+        qLiveEnds.delete(ends);
+        for (let mi = 0; mi < maps.length; mi++) {
+          const m = maps[mi];
+          if (mapped[mi]) { try { m.mb.unmap(); } catch {} }
+          try { m.mb.destroy(); } catch {}
+          try { m.rb.destroy(); } catch {}
+        }
+        return;
+      }
       for (let mi = 0; mi < maps.length; mi++) {
         const m = maps[mi];
         if (mapped[mi]) {
@@ -3872,6 +5439,8 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         }
       }
       if (done) await done;
+      if (lost) { qLiveEnds.delete(ends); return; }
+      qLiveEnds.delete(ends);
       for (let ei = 0; ei < ends.length; ei++) {
         const e = ends[ei];
         if (e.kind === 1) {
@@ -3884,7 +5453,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         }
         bumpQueries();
       }
-    }).catch(e => { if (!lost) report('gpu.js: query results: ' + e.message); }).finally(() => { qInFlight--; });
+    }).catch(e => { qLiveEnds.delete(ends); if (!lost) report('gpu.js: query results: ' + e.message); }).finally(() => { qInFlight--; });
   }
   function query(h, a) {
     const id = h[a], op = h[a + 1], ptr = h[a + 2];
@@ -3945,8 +5514,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   }
   const VERSION_MAX_BYTES = 64 << 10;
   function newBuf(size, kind) {
-    const usage = (kind ? GPUBufferUsage.INDEX : GPUBufferUsage.VERTEX) | GPUBufferUsage.COPY_DST |
-      (size <= VERSION_MAX_BYTES ? GPUBufferUsage.COPY_SRC : 0);
+    const usage = (kind ? GPUBufferUsage.INDEX : GPUBufferUsage.VERTEX) | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC;
     for (let i = 0; i < pool.length; i++) {
       const p = pool[i];
       if (p.size === size && p.kind === kind && p.encN < ps_.encN) {
@@ -3963,6 +5531,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     if (!b) return;
     const off = h[a + 1], n = h[a + 2], boff = h[a + 3], flags = h[a + 4];
     if (!n) return;
+    rnGfxSnowMirror(h[a], b, off, u8, blob, boff, n);
     // Small index buffers are often submitted in full, unchanged, between two draws.
     // Reuse the CPU mirror already kept for the full-cover test. Compare every byte.
     if (off === 0 && n <= 4096) {
@@ -4024,7 +5593,14 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         b.buf = newBuf(b.size, b.kind);
         b.uid = nextUid++;
         b.used = 0; b.dyn = 1;
-      } else if (!(flags & 0x1000)) flushEnc();     // plain lock of a buffer a recorded draw reads
+      } else if (!(flags & 0x1000)) {               // plain lock of a buffer a recorded draw reads
+        flushEnc();
+        if (T.on) {
+          const old = b.buf, e = device.createCommandEncoder(); pool.push({ buf: old, size: b.size, kind: b.kind, encN: ps_.encN }); poolBytes += b.size;
+          b.buf = newBuf(b.size, b.kind); b.uid = nextUid++; b.used = 0; b.dyn = 1;
+          e.copyBufferToBuffer(old, 0, b.buf, 0, b.size); device.queue.submit([e.finish()]); cumStats.midCopies = (cumStats.midCopies || 0) + 1;
+        }
+      }
     }
     cumStats.bdFallback++; cumStats.wbBufDirect += n;
     qWriteBuf(b.buf, off, u8, blob + boff, n);
@@ -4036,7 +5612,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     cap = Math.max(need, cap * 2, 1 << 20);
     return device.createBuffer({ size: cap + 3 & ~3, usage: usage | GPUBufferUsage.COPY_DST });
   }
-  function upload(s) {
+  function upload(s, twice) {
     const h = M.HEAPU32, u8 = M.HEAPU8;
     const vtx = h[s + 2], nvtx = h[s + 3] + 3 & ~3, idx = h[s + 4], nidx = h[s + 5], uni = h[s + 6], nuni = h[s + 7];
     let b;
@@ -4052,7 +5628,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     }
     const uUsage = GPUBufferUsage.UNIFORM | (useBundle ? GPUBufferUsage.STORAGE : 0);
     const uInit = useBundle ? (8 << 20) : (1 << 20);
-    if ((b = grow(ucap, Math.max(nuni + GPU_VC_BYTES, ubuf ? 0 : uInit), uUsage)) || !ubuf) {   // slack: a block's window may run past the arena
+    if ((b = grow(ucap, Math.max((twice ? MF.base + 4 * MF.outN : nuni) + GPU_VC_BYTES, ubuf ? 0 : uInit), uUsage)) || !ubuf) {   // slack: a block's window may run past the arena
       if (ubuf) { clearBundles(); ubuf.destroy(); }
       ubuf = b || device.createBuffer({ size: uInit, usage: uUsage | GPUBufferUsage.COPY_DST }); ucap = ubuf.size;
       ubind = device.createBindGroup({ layout: drawBgl, entries: [{ binding: 0, resource: { buffer: ubuf, size: GPU_VC_BYTES } },
@@ -4067,23 +5643,62 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     if (nvtx) qWriteBuf(vbuf, 0, u8, vtx, nvtx);
     if (nidx) qWriteBuf(ibuf, 0, u8, idx, nidx + 3 & ~3);
     if (nuni) qWriteBuf(ubuf, 0, u8, uni, nuni);
+    if (twice && MF.outN) { cumStats.wbUni += 4 * MF.outN; device.queue.writeBuffer(ubuf, MF.base, MF.out, 0, MF.outN); }
   }
 
-  function texData(h, u8, blob, a) {
-    const img = res.get(h[a]);
-    if (!img || !img.tex) { note('texdata', `data for unknown texture ${h[a]}`); return; }
-    if (img.tex && img.used === ps_.encN) flushEnc();
-    img.gen++;
-    const level = h[a + 1], layer = h[a + 2], x = h[a + 3], y = h[a + 4];
-    if (level >= img.levels) return;
-    let w = h[a + 5], th = h[a + 6];
-    const d = Math.max(1, h[a + 7]), bpr = h[a + 8], p = blob + h[a + 9];
+  function uploadTexBytes(img, level, layer, x, y, w, th, d, bpr, u8, p, byteLen) {
+    if (img.pending) {
+      // The mailbox and the restore scratch buffer are both recycled. Retain only
+      // the last complete write per subresource. A partial write ends deferral.
+      if (!x && !y && d === 1 && w === lvlW(img, level) && th === lvlH(img, level)) {
+        const key = layer * img.levels + level;
+        const bytes = new Uint8Array(u8.subarray(p, p + byteLen));
+        cumStats.lazyStagedBytes += bytes.length - (img.pending.get(key)?.bytes.length || 0);
+        img.pending.set(key, { level, layer, w, th, bpr, bytes });
+        return;
+      }
+      finishPending(img, true);
+    }
     const rows = (img.bc || img.bcSw) ? Math.ceil(th / 4) : th;
     if (img.bc) {
       w = Math.min(Math.ceil(w / 4) * 4, Math.ceil(lvlW(img, level) / 4) * 4 - x);
       th = Math.min(rows * 4, Math.ceil(lvlH(img, level) / 4) * 4 - y);
     }
-    const byteLen = Math.min(bpr * rows * d, u8.byteLength - p);
+    if (img.astc) {
+      if (w <= 0 || th <= 0) return;
+      const i = level * img.layers + layer, t0 = performance.now(), sa = cumStats.astc;
+      if (!img.astcInit[i]) { if (x || y || w < lvlW(img, level) || th < lvlH(img, level)) astcBlack(img, level, layer); else { img.astcInit[i] = 1; img.astcTodo--; } }
+      device.queue.writeTexture({ texture: img.tex, mipLevel: level, origin: [x, y, layer] },
+        ASTC.fromBc1(u8, p, bpr, w, th), { bytesPerRow: w * 4, rowsPerImage: th / 4 }, [w, th, 1]);
+      sa.uploads++; sa.upBytes += w * th / 2; sa.ms += performance.now() - t0;
+      return;
+    }
+    if (img.etc) {
+      if (w <= 0 || th <= 0) return;
+      const t0 = performance.now(), se = cumStats.etc2;
+      const bx = Math.ceil(w / 4), by = Math.ceil(th / 4);
+      if (bx <= 0 || by <= 0) return;
+      if (etcUsed >= (etcConv.ringSlots || 2048) - 8) flushEnc();
+      const dstBpr = (bx * 16 + 255) & ~255;
+      const needSrc = (by - 1) * bpr + bx * 16;
+      const srcSize = Math.max(256, (Math.max(byteLen, needSrc) + 3) & ~3);
+      const dstSize = Math.max(256, by * dstBpr);
+      const srcBuf = device.createBuffer({ size: srcSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      const dstBuf = device.createBuffer({ size: dstSize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      if ((byteLen & 3) === 0 && (bpr & 3) === 0 && needSrc <= byteLen && p + byteLen <= u8.byteLength) {
+        qWriteBuf(srcBuf, 0, u8, p, byteLen);
+      } else {
+        const pad = new Uint8Array(srcSize);
+        pad.set(u8.subarray(p, Math.min(u8.byteLength, p + byteLen)));
+        device.queue.writeBuffer(srcBuf, 0, pad);
+      }
+      etcConv.convert(preEnc(), { gf: img.gf, srcBuffer: srcBuf, srcOffset: 0, srcBytesPerRow: bpr, blocksX: bx, blocksY: by, dstBuffer: dstBuf, dstOffset: 0, dstBytesPerRow: dstBpr });
+      preEnc().copyBufferToTexture({ buffer: dstBuf, bytesPerRow: dstBpr, rowsPerImage: by }, { texture: img.tex, mipLevel: level, origin: [x, y, layer] }, [w, th, 1]);
+      etcDying.push(srcBuf, dstBuf);
+      etcUsed++;
+      se.uploads++; se.upBytes += byteLen; se.ms += performance.now() - t0;
+      return;
+    }
     if (img.bcSw) {
       const rgba = decodeBc(img.bcSw, u8, p, bpr, w, th, d);
       device.queue.writeTexture({ texture: img.tex, mipLevel: level, origin: [x, y, layer] },
@@ -4095,11 +5710,54 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     else qWriteTex({ texture: img.tex, mipLevel: level, origin: [x, y, layer] },
       u8, p, byteLen, { bytesPerRow: bpr, rowsPerImage: rows }, [w, th, d]);
   }
+  function texData(h, u8, blob, a) {
+    const img = res.get(h[a]);
+    if (!img || (!img.tex && !img.pending)) { note('texdata', `data for unknown texture ${h[a]}`); return; }
+    if (img.tex && img.used === ps_.encN) flushEnc();
+    img.gen++;
+    const level = h[a + 1], rawLayer = h[a + 2], ownBack = (rawLayer & 0x10000) !== 0, layer = rawLayer & 0xffff;
+    const x = h[a + 3], y = h[a + 4];
+    if (level >= img.levels) return;
+    const w = h[a + 5], th = h[a + 6];
+    const d = Math.max(1, h[a + 7]), bpr = h[a + 8], p = blob + h[a + 9];
+    const rows = (img.bc || img.bcSw) ? Math.ceil(th / 4) : th;
+    const byteLen = Math.min(bpr * rows * d, u8.byteLength - p);
+    if (ownBack && ownStore) ownStore.putTex(h[a], level, layer, w, th, bpr, u8, p, byteLen);
+    uploadTexBytes(img, level, layer, x, y, w, th, d, bpr, u8, p, byteLen);
+  }
+  function ownIndex(h, a) {
+    const kind = h[a + 3];
+    if (kind === 2) ownStore.clear();
+    else if (kind === 3) { Atomics.store(M.HEAP32, h[a + 2] >>> 2, ownStore.adopt(h[a]) ? 1 : 2); }
+    else if (kind === 4) ownStore.mark(h[a]);
+  }
+  function ownRestore(h, a) {
+    if (!ownStore) return;
+    const id = h[a], level = h[a + 1], layer = h[a + 2], kind = h[a + 3];
+    if (kind >= 2) { ownIndex(h, a); return; }
+    if (kind === 1) {
+      const b = bufsA[id];
+      if (!b) return;
+      ownStore.restoreBuf(id, (src, len) => {
+        const n = (len + 3) & ~3;
+        if (n === len) device.queue.writeBuffer(b.buf, 0, src, 0, len);
+        else { const pad = new Uint8Array(n); pad.set(src); device.queue.writeBuffer(b.buf, 0, pad, 0, n); }
+      });
+    } else {
+      const img = res.get(id);
+      if (!img || (!img.tex && !img.pending) || level >= img.levels) return;
+      ownStore.restoreTex(id, level, layer, (src, w, th, bpr, len) => {
+        uploadTexBytes(img, level, layer, 0, 0, w, th, 1, bpr, src, 0, len);
+      });
+    }
+  }
 
   let lastBlit = null;
   function blit(h, f32, a) {
     const sId = h[a], dId = h[a + 6];
     const s = resA[sId], d = resA[dId];
+    if (s?.pending) finishPending(s, true);
+    if (d?.pending) finishPending(d, true);
     if (!s || !d || !s.tex || !d.tex) return;
     const sl = h[a + 1], dl = h[a + 7];
     const sx0 = h[a + 2], sy0 = h[a + 3], sx1 = h[a + 4], sy1 = h[a + 5], dx0 = h[a + 8], dy0 = h[a + 9], dx1 = h[a + 10], dy1 = h[a + 11], filt = h[a + 12];
@@ -4113,6 +5771,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       return;
     }
     settle(s);
+    if (s.astcTodo) astcReady(s);
     const fullDst = dx0 === 0 && dy0 === 0 && dx1 >= lvlW(d, dl) && dy1 >= lvlH(d, dl);
     if (fullDst && d.clear.size) {
       if (s.depth) { const z = d.clear.get(0); if (z) { delete z.z; if (z.s === undefined) d.clear.delete(0); } }
@@ -4125,13 +5784,13 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     const same = sx1 - sx0 === dx1 - dx0 && sy1 - sy0 === dy1 - dy0;
     if (same && s.fmt === d.fmt && !s.depth && !(s === d && sl === dl)) {
       if (pktSwapBlits.has(a)) {
-        // Verify every bind group referencing s or d can be rebuilt (has rawWords & rtTids) before swapping.
+        // Verify every bind group referencing s or d can be rebuilt (has stageWords & rtTids) before swapping.
         let canDoSwap = true;
         for (const tid of [s.id, d.id]) {
           const ks = texBinds.get(tid);
           if (ks) for (const bid of ks) {
             const be = bindArr[bid];
-            if (be && (!be.rawWords || !be.rtTids || !be.rtTids.length)) { canDoSwap = false; break; }
+            if (be && (!be.stageWords || !be.rtTids || !be.rtTids.length)) { canDoSwap = false; break; }
           }
           if (!canDoSwap) break;
         }
@@ -4162,13 +5821,23 @@ async function openGpu(M, canvas, report, onFirst, opts) {
               const lastTex = resA[rtIds[rtIds.length - 1]]?.tex || null;
               let cached = m.get(lastTex);
               if (!cached) {
-                cached = buildBindGroupFromWords(be.rawWords, 0, null);
+                cached = buildBindGroupForLayout(be.stageMask, be.stageWords, be.layoutK, 0, null);
                 m.set(lastTex, cached);
               }
               if (be.bg !== cached) {
                 evictBundlesFor(be.uid);
+                if (be.byBgl) {
+                  for (const av of be.byBgl.values()) evictBundlesFor(av.uid);
+                  be.byBgl.clear();
+                }
+                if (be.ringVariants) {
+                  for (const rv of be.ringVariants.values()) {
+                    evictBundlesFor(rv.uid);
+                    if (rv.byBgl) { for (const av of rv.byBgl.values()) evictBundlesFor(av.uid); rv.byBgl.clear(); }
+                  }
+                  be.ringVariants = null;
+                }
                 be.bg = cached;
-                be.ringVariants = null;
                 be.uid = nextUid++;
                 be.evicted = false;
                 if (ps_.curBind === be) ps_.curBind = null;
@@ -4217,8 +5886,33 @@ async function openGpu(M, canvas, report, onFirst, opts) {
 
   // The rows reach the guest when the GPU has drawn them; the game thread waits on box.reads.
   function read(h, a) {
-    const img = res.get(h[a]), level = h[a + 1], layer = h[a + 2], w = h[a + 3], th = h[a + 4], pitch = h[a + 5], dst = h[a + 6];
+    const id = h[a], img = res.get(id), level = h[a + 1], layer = h[a + 2], w = h[a + 3], th = h[a + 4], pitch = h[a + 5], dst = h[a + 6];
     const bump = () => { if (lost) return; Atomics.add(M.HEAP32, box + B_READS, 1); ringNotify(M.HEAP32, box, B_READS); };
+    const vb = bufsA[id];
+    if (vb) {                                             // host/d3d9.c own_ask: whole buffer, w = byte offset, th = bytes
+      views();
+      if (ownStore && ownStore.readBuf(id, w, th, M.HEAPU8, dst)) { pk.reads++; bump(); return; }
+      endPass(); pk.reads++;
+      const buf = device.createBuffer({ size: th, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      enc().copyBufferToBuffer(vb.buf, w, buf, 0, th); flushEnc(); readsInFlight++;
+      onLoss.wait(buf.mapAsync(GPUMapMode.READ).then(() => true, e => { if (!lost) report('STOP gpu.js: buffer read failed: ' + e.message); return false; }))
+        .then(ok => { if (ok && !lost) { views(); M.HEAPU8.set(new Uint8Array(buf.getMappedRange()), dst); } })
+        .finally(() => { readsInFlight--; try { buf.destroy(); } catch {} bump(); });
+      return;
+    }
+    if (ownStore && img) { views(); if (ownStore.readTex(id, level, layer, th, pitch, M.HEAPU8, dst)) { pk.reads++; bump(); return; } }
+    if (img?.pending) finishPending(img, true);
+    if (img && img.tex && img.bc) {
+      settle(img); endPass(); pk.reads++;
+      const n = img.bpt * (w + 3 >> 2), rows = th + 3 >> 2, br = n + 255 & ~255;
+      const buf = device.createBuffer({ size: br * rows, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      enc().copyTextureToBuffer({ texture: img.tex, mipLevel: level, origin: [0, 0, layer] }, { buffer: buf, bytesPerRow: br }, [w, th, 1]);
+      flushEnc(); readsInFlight++;
+      onLoss.wait(buf.mapAsync(GPUMapMode.READ).then(() => true, e => { if (!lost) report('STOP gpu.js: BC read failed: ' + e.message); return false; }))
+        .then(ok => { if (ok && !lost) { const src = new Uint8Array(buf.getMappedRange()); views(); for (let r = 0; r < rows; r++) M.HEAPU8.set(src.subarray(r * br, r * br + n), dst + r * pitch); } })
+        .finally(() => { readsInFlight--; try { buf.destroy(); } catch {} bump(); });
+      return;
+    }
     if (!img || !img.tex || img.depth || img.bc) { note('read', `readback of ${img ? img.fmt : 'unknown'} image not supported`); bump(); return; }
     settle(img);
     endPass();
@@ -4228,31 +5922,43 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     enc().copyTextureToBuffer({ texture: img.tex, mipLevel: level, origin: [0, 0, layer] }, { buffer: buf, bytesPerRow: row }, [w, th, 1]);
     flushEnc();
     readsInFlight++;
-    buf.mapAsync(GPUMapMode.READ).then(() => {
-      const src = new Uint8Array(buf.getMappedRange()), n = img.bpt * w;
-      if (img.swz) for (let i = 0; i < src.length; i += 4) { const t = src[i]; src[i] = src[i + 2]; src[i + 2] = t; }
-      views();
-      if (dst + pitch * (th - 1) + n > M.HEAPU8.length) { note('readptr', 'read pointer outside the heap'); return; }
-      for (let r = 0; r < th; r++) M.HEAPU8.set(src.subarray(r * row, r * row + n), dst + r * pitch);
-    }).catch(e => { if (!lost) report('STOP gpu.js: read failed: ' + e.message); }).finally(() => { readsInFlight--; buf.destroy(); bump(); });
+    onLoss.wait(buf.mapAsync(GPUMapMode.READ).then(() => true, e => { if (!lost) report('STOP gpu.js: read failed: ' + e.message); return false; }))
+      .then(ok => {
+        if (!ok || lost) return;
+        const src = new Uint8Array(buf.getMappedRange()), n = img.bpt * w;
+        if (img.swz) for (let i = 0; i < src.length; i += 4) { const t = src[i]; src[i] = src[i + 2]; src[i + 2] = t; }
+        views();
+        if (dst + pitch * (th - 1) + n > M.HEAPU8.length) { note('readptr', 'read pointer outside the heap'); return; }
+        for (let r = 0; r < th; r++) M.HEAPU8.set(src.subarray(r * row, r * row + n), dst + r * pitch);
+      }).finally(() => { readsInFlight--; try { buf.destroy(); } catch {} bump(); });
   }
 
   function free(id) {
     const img = res.get(id);
     if (img) {
       if (img.used === ps_.encN || img === ps_.rt || img === ps_.ds) flushEnc();
-      if (img.tex) { img.tex.destroy(); destroyedTextures++; vramAccountSub(img.vramBytes); }
+      if (img.pending) finishPending(img, false);
+      if (img.tex) { kill(img.tex); destroyedTextures++; vramAccountSub(img.vramBytes); }
       if (img.ring) {
-        for (const r of img.ring) if (r && r.tex && r.tex !== img.tex) { r.tex.destroy(); destroyedTextures++; vramAccountSub(img.vramBytes); }
+        for (const r of img.ring) if (r && r.tex && r.tex !== img.tex) { kill(r.tex); destroyedTextures++; vramAccountSub(img.vramBytes); }
         img.ring = null;
       }
       img.gen++;
       if (lastBlit && (lastBlit.s === img || lastBlit.d === img)) lastBlit = null;
-      img.sized?.forEach(d => { d.tex.destroy(); destroyedTextures++; });
+      img.sized?.forEach(d => { kill(d.tex); destroyedTextures++; });
       res.delete(id);
+      if (id === rnGfxSsaoId) { rnGfxSsaoId = 0; rnGfxSsaoW = rnGfxSsaoH = 0; }
+      if (id === rnGfxSsaoScratchId) rnGfxSsaoScratchId = 0;
+    }
+    rnGfxCpuMir.delete(id);
+    if (rnGfxSnow.built && (id === rnGfxSnow.vbId || id === rnGfxSnow.ibId)) {
+      if (rnGfxSnow.cVb) { rnGfxSnow.cVb.buf.destroy(); rnGfxSnow.cVb = null; }
+      if (rnGfxSnow.cIb) { rnGfxSnow.cIb.buf.destroy(); rnGfxSnow.cIb = null; }
+      bufsA[999901] = undefined; bufsA[999902] = undefined;
+      rnGfxSnow.built = false; rnGfxSnow.vbId = rnGfxSnow.ibId = 0; rnGfxSnow.ranges.clear();
     }
     const b = bufsA[id];
-    if (b) { if (b.used === ps_.encN || b.preEnc === ps_.encN || b.copiedEnc === ps_.encN) flushEnc(); evictBundlesFor(b.uid); b.buf.destroy(); destroyedBuffers++; bufs.delete(id); }
+    if (b) { if (b.used === ps_.encN || b.preEnc === ps_.encN || b.copiedEnc === ps_.encN) flushEnc(); evictBundlesFor(b.uid); kill(b.buf); destroyedBuffers++; bufs.delete(id); }
     const sh = shaders.get(id);
     if (sh) {
       shaders.delete(id);
@@ -4277,8 +5983,9 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   function parseShader(h, u8, a) {
     const n = h[a + 2], m = h[a + 3], p = (a + 22 + n) * 4;
     const isPs = h[a + 1] === 1;
-    const code = compat ? compatSrgb(textDec.decode(u8.slice(p, p + m)), isPs) : textDec.decode(u8.slice(p, p + m));
-    const sh = { isPs, code, inputs: Array.from(h.subarray(a + 4, a + 20)), texMask: h[a + 20] & 0xffff, cubeMask: h[a + 20] >>> 16,
+    const text = textDec.decode(u8.slice(p, p + m)), code = shaderText(text, isPs);
+    const tags = rnGfxShaderTags(code, isPs);
+    const sh = { isPs, mid: MF && globalThis.midRows(text, isPs), isSnow: tags.isSnow, isGamma: tags.isGamma, isSsaoGen: tags.isSsaoGen, isSsaoHBlur: tags.isSsaoHBlur, isSsaoVBlur: tags.isSsaoVBlur, code, inputs: Array.from(h.subarray(a + 4, a + 20)), texMask: h[a + 20] & 0xffff, cubeMask: h[a + 20] >>> 16,
       cmpMask: h[a + 21] & 0xffff, volMask: h[a + 21] >>> 16, mods: new Map(), dtMods: new Map() };
     // Compile shader modules lazily on pipeline creation (never eagerly for unused SDS shaders).
     const hash = shaderHash(isPs, sh.inputs, code);
@@ -4305,7 +6012,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const pktParsedSh = new Map(), pktParsedDl = new Map();
   function packetPipes(slot) {
     views();
-    pktFreshKeys.clear(); pktParsedSh.clear(); pktParsedDl.clear(); pktDefer.clear();
+    pktFreshKeys.clear(); pktParsedSh.clear(); pktParsedDl.clear();
     const h = M.HEAPU32, u8 = M.HEAPU8, s = box + B_SLOT + slot * B_SLOTN, end = (h[s] >>> 2) + h[s + 1], waits = [];
     let ovSh = null, ovDl = null;
     const getSh = id => (ovSh && ovSh.has(id)) ? ovSh.get(id) : shaders.get(id);
@@ -4348,19 +6055,18 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         if (cur.promise) waits.push(cur.promise);
         continue;
       }
-      // Do not build descriptors or launch createRenderPipelineAsync for every new pipeline in one packet: a chapter
-      // load can define hundreds at once, which stalled the worker's frame loop 88-322 ms. Capture the shader/decl
-      // objects, run at most DEFER_MAX compiles at a time, and feed the rest from pumpDefer() one job per tick.
-      const wa = a + 4, vsId = h[wa + D_VS], psId = h[wa + D_PS], dlId = h[wa + D_DECL];
-      const vsObj = getSh(vsId), psObj = getSh(psId), dlObj = getDl(dlId);
+      // Capture immutable shader/decl objects into a content-addressed CompiledPipe entry in `warm`.
+      // Pipeline numeric IDs are never stored here; makePipe attaches pipeArr[id] by content key in command order.
+      const wa = a + 4;
+      const vsObj = getSh(h[wa + D_VS]), psObj = getSh(h[wa + D_PS]), dlObj = getDl(h[wa + D_DECL]);
       if (!vsObj || !psObj || !dlObj) continue;
-      const job = { id: h[a], key, raw: h.slice(a, a + 4 + D_N), vsId, psId, dlId, vsObj, psObj, dlObj,
-        state: 'queued', e: null, pe: { p: null, pNoDs: null, late: true, uid: nextUid++ } };
-      const e = { p: null, promise: null, meta: null, defer: job };
-      job.e = e;
+      const raw = h.slice(a, a + 4 + D_N);
+      const e = { key, p: null, promise: null, meta: null, defer: null, waiters: null, pNoDs: null, noDsPending: false,
+        vsObj, psObj, dlObj, raw };
+      const job = { key, raw, vsObj, psObj, dlObj, state: 'queued', e };
+      e.defer = job;
       warm.set(key, e);
       pktFreshKeys.add(key);
-      pktDefer.set(job.id, job);
       pk.packetAsync++; cumStats.packetAsync++;
       if (deferActive < DEFER_MAX) startDeferJob(job);
       else deferQ.push(job);
@@ -4429,7 +6135,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
           const be = bindArr[bid];
           if (!be) { ok = false; break; }
           if (be.tids && be.tids.includes(sId)) {
-            if (!be.rawWords) { ok = false; break; }
+            if (!be.stageWords) { ok = false; break; }
             epReadsS = true;
             sBinds.add(bid);
           }
@@ -4499,6 +6205,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   function run(slot) {
     sweepModCache(performance.now());
     if (paceHeld) drawHeld();
+    playTape();
     views();
     const h = M.HEAPU32, u8 = M.HEAPU8, f32 = M.HEAPF32, s = box + B_SLOT + slot * B_SLOTN;
     const blob = h[s + 8], end = (h[s] >>> 2) + h[s + 1];
@@ -4507,9 +6214,13 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     curUniBase = h[s + 6];
     curUniEndW = (curUniBase + h[s + 7]) >>> 2;
     const tu = performance.now();
-    upload(s);
+    if (presentMode === 'raf') ackEarly(h, h[s] >>> 2, end);
+    const twice = midStep(h, f32, s, end);
+    upload(s, twice);
+    T.on = twice; T.uv = T.up = T.um = -1;
     pk.upms = performance.now() - tu;
     computePacketDiscards(h, h[s] >>> 2, end);
+    rnGfxSnowCompact(h, h[s] >>> 2, end);
     for (let i = h[s] >>> 2; i < end;) {
       const iStart = i;
       const op = h[i] & 255, a = i + 1;
@@ -4521,10 +6232,13 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         // the submit holding them is done. In one submit per Present that was the whole frame (shadows, colour, post). Submit
         // once here, where the game leaves the queries' target anyway: no pass is split, the results are the same.
         if (qN > qResolved && !qOpen.length && (h[a + X_RT] !== ps_.rtId || h[a + X_DS] !== ps_.dsId)) { flushEnc(); cumStats.qSplits++; }
+        if (rnGfxGammaSkip(h, f32, a)) break;
+        rnGfxSsaoPatchDraw(h, a);
         if (useBundle && !qOpen.length) i = drawRun(h, f32, a, i, end);
         else draw(h, f32, a);
         break;
       case GPU_CLEAR: {
+        if (rnGfxSsaoClearSkip(h, a, i, end)) break;
         const nextAfter = coalesceShadowCascades(h, f32, iStart, end);
         if (nextAfter >= 0) i = nextAfter;
         else clear(h, f32, a);
@@ -4535,7 +6249,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       case GPU_CUBE: newImage(h[a], { w: h[a + 1], h: h[a + 1], levels: h[a + 2], gf: h[a + 3], layers: 6, target: h[a + 4] & 1 }); break;
       case GPU_VOLUME: newImage(h[a], { w: h[a + 1], h: h[a + 2], d: h[a + 3], levels: h[a + 4], gf: h[a + 5], dim: '3d' }); break;
       case GPU_TARGET: newImage(h[a], { w: h[a + 1], h: h[a + 2], gf: h[a + 3], target: 1 }); break;
-      case GPU_FREE: free(h[a]); break;
+      case GPU_FREE: if (ownStore) ownStore.freeId(h[a]); ownTexBc.delete(h[a]); free(h[a]); break;
       case GPU_PIPE: makePipe(h, a); break;
       case GPU_BINDS: makeBinds(h[a], h, a); break;
       case GPU_UNPIPE: if (pipeArr[h[a]] !== undefined) { if (pipeArr[h[a]]) evictBundlesFor(pipeArr[h[a]].uid); pipeArr[h[a]] = undefined; livePipes--; } break;
@@ -4575,15 +6289,17 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         break;
       }
       case GPU_PRESENT: {
-        asked.shown++;
+        if (!early) asked.shown++;
         const rt = res.get(h[a]), w = h[a + 1], th = h[a + 2];
-        if (!rt) { note('present', 'Present of an unknown target'); shown(); break; }
+        if (!rt) { note('present', 'Present of an unknown target'); if (!early) shown(); early = false; break; }
         settle(rt);
         endPass();
         // Shader-ready gate: a frame that skipped a real burst of parked draws (chapter load / scene cut / first frame)
         // is half-drawn ("layered" pop-in). Hold the previous clean frame (or title card) until lateSkip drains to 0,
         // while allowing a lone minor particle/decal compile during steady driving without flashing the overlay.
         lastFrameDraws = pk.draws;
+        if (pcHistory.length && lastFrameDraws < 100 && !pcInFlight) pcPump();
+        globalThis.rnRumFrame?.(pk.draws);
         const nowGate = performance.now();
         // One hold per world entry (the first world frame after boot, a loading screen or a menu: under 100 draws), then the
         // picture moves: in play a late pipeline only skips its own draws. Holding in play froze the picture 17 times
@@ -4616,6 +6332,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
           draws: pk.draws, passes: pk.passes, pipewait: +pk.pipewait.toFixed(2), ms: 0,
         } : null;
         if (feelRec) { feelPushFrame(feelRec); feelCurPresRec = feelRec; }
+        const twiceNow = T.on; T.on = false;
         if (presentMode === 'immediate') {
           presentDirect(rt, w, th, false, feelRec, gateHold);
           if (feelRec) feelRec.t_shown = feelRec.t_submit;
@@ -4642,7 +6359,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
               device.queue.onSubmittedWorkDone().then(() => { readyQ.push(performance.now() - rel); if (readyQ.length > 64) readyQ.shift(); }, () => {});
             }
           }
-          pacePres = now;
+          governPace(now, govDraws + pk.draws >= 100 && !gateHold, now - paceRel);
           if (jitOn) {
             jitLastGuestP90 = jitGuestQ.length >= 8 ? jitQuantile(jitGuestQ, 0.90) : Math.max(5.5, paceWork);
             jitLastGpuP85 = jitGpuQ.length >= 8 ? jitQuantile(jitGpuQ, 0.90) : (opts.aa === '0' ? 6.0 : 16.5);
@@ -4699,24 +6416,42 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         } else {
           if (gateHold) {
             setGameAspect(w, th);
-            shownQ.push({ hold: true, w, h: th });
+            shownQ.push({ hold: true, w, h: th, acked: early });
             if (feelRec) feelRafFifo.push(feelRec);
+            if (twiceNow) dropTape();
           } else {
             setGameAspect(w, th);
-            const q = queueTex(w, th);
+            const q = queueTex(w, th); q.mid = twiceNow; q.second = false; q.acked = early;
             enc().copyTextureToTexture({ texture: rt.tex }, { texture: q.tex }, [w, th]);
+            T.due = twiceNow;
             flushEnc();
-            if (feelRec) feelRafFifo.push(feelRec);
+            if (feelRec) feelRafFifo.push(twiceNow ? { ...feelRec, mid: 1 } : feelRec);
             if (releaseGate) q.ready = true;
             shownQ.push(q);
+            if (twiceNow) {
+              const x = queueTex(w, th); x.mid = false; x.second = true; x.playing = !gateHold && govDraws + pk.draws >= 100; x.guestMs = performance.now() - relAt; x.acked = false;
+              T.rt = rt.tex; T.q = x; T.w = w; T.h = th; shownQ.push(x); if (feelRec) feelRafFifo.push(feelRec);
+              midLoad();
+            }
           }
+          if (gov) {
+            const now = performance.now(), rel = relAt;
+            const tail = shownQ[shownQ.length - (twiceNow && !gateHold ? 2 : 1)];
+            lastPlaying = tail.playing = !gateHold && govDraws + pk.draws >= 100;
+            tail.guestMs = now - rel;
+            if (gov.cap === 30 && rel && now - rel < 2 * step) device.queue.onSubmittedWorkDone().then(() => { readyQ.push(performance.now() - rel); if (readyQ.length > 64) readyQ.shift(); }, () => {});
+            releaseHead();
+          }
+          early = false;
           // host RN_FFWD_UNTIL_S presents without waiting for the screen: keep the newest frames, count the rest as shown. With
           // the screen wait (host/gpu.c gpu_wait, GPU_QUEUED 2) the queue never holds more than 2, so this never drops a frame.
-          while (shownQ.length > 2) {
-            const qd = shownQ.shift();
-            if (!qd.hold) freeQ.push(qd);
-            shown();
+          while (shownQ.length > 2 && shownQ.reduce((k, q) => k + !q.second, 0) > 2) do {
+            retireHead(shownQ.shift());
             if (feelOn) { const dr = feelRafFifo.shift(); if (dr) { dr.dropped = true; dr.t_shown = +feelNow().toFixed(3); } }
+          } while (shownQ[0]?.second);
+          // A step that missed its first refresh starts the next one now, not when it is shown: the game catches up instead of staying late.
+          if (MF && step > 1.5 * period && shownQ.length === 1 + !!twiceNow && !shownQ[0].acked && !gateHold && rafSince >= Math.round(step / period) - (Math.round(step / period) >> 1)) {
+            ackStep(shownQ[0]);
           }
         }
         pk.present = 1; frameNo++;
@@ -4725,7 +6460,18 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       case GPU_READ: asked.reads++; read(h, a); break;
       case GPU_BLIT: blit(h, f32, a); break;
       case GPU_QUERY: if (h[a + 1]) asked.queries++; query(h, a); break;
-      case GPU_RESTORE: break;
+      case GPU_RESTORE:
+        rnGfxSsaoId = 0; rnGfxSsaoScratchId = 0; rnGfxSsaoW = rnGfxSsaoH = 0;
+        if (rnGfxSnow.built) {
+          if (rnGfxSnow.cVb) { rnGfxSnow.cVb.buf.destroy(); rnGfxSnow.cVb = null; }
+          if (rnGfxSnow.cIb) { rnGfxSnow.cIb.buf.destroy(); rnGfxSnow.cIb = null; }
+          bufsA[999901] = undefined; bufsA[999902] = undefined;
+          rnGfxSnow.built = false; rnGfxSnow.vbId = rnGfxSnow.ibId = 0; rnGfxSnow.ranges.clear();
+        }
+        rnGfxCpuMir.clear();
+        break;
+      case GPU_OWN_STORE: if (ownStore) ownStore.putBuf(h[a], h[a + 1], u8, blob + h[a + 2]); break;
+      case GPU_OWN_RESTORE: ownRestore(h, a); break;
       default: fail(`unknown command ${op}`);
       }
     }
@@ -4741,6 +6487,17 @@ async function openGpu(M, canvas, report, onFirst, opts) {
   const ch = new MessageChannel(), yields = [];
   ch.port1.onmessage = () => yields.shift()?.();
   const yieldTask = () => new Promise(f => { yields.push(f); ch.port2.postMessage(0); });
+  // A 6 ms budget cannot rely on a timer that may fire in 15.625 ms. Before the first picture,
+  // check the deadline between GPU tasks instead. The compiler and cancellation still get a turn.
+  async function bootPipeWait(all, budget) {
+    const end = performance.now() + budget;
+    let done = false;
+    const deadline = async () => {
+      while (!done && performance.now() < end) await yieldTask();
+    };
+    try { await onAbort.wait(Promise.race([all, deadline()])); }
+    finally { done = true; }
+  }
   const diagCols = ['t', 'present', 'ms', 'pipewait', 'upms', 'draws', 'passes', 'pipes', 'shaders', 'packetAsync', 'syncFallbacks', 'prewarm', 'modMisses', 'bundleHits', 'bundleBuilds', 'skipped', 'parked', 'lateSkip'];
   const DIAG_CAP = 1200, SPIKE_CAP = 400;
   const diagPkts = new Array(DIAG_CAP), diagSpikes = [];
@@ -4756,16 +6513,43 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       diagSpikes.push(row);
     }
   };
-  let stopped = false;
   const startsRestore = slot => { const h = M.HEAPU32, s = box + B_SLOT + slot * B_SLOTN, i = h[s] >>> 2; return h[s + 1] > 0 && (h[i] & 255) === GPU_RESTORE && h[i + 1] === restoreGen; };
-  // Takes a packet made for the lost device without drawing it: queries answer visible, readbacks and Presents complete.
+  // Takes a packet made for the lost device without drawing it: queries answer visible, readbacks and Presents complete,
+  // and single-owner OPFS writes/reads/frees still apply so host-dropped managed resources survive device loss.
   function drain(done) {
-    const h = M.HEAPU32, s = box + B_SLOT + (done % GPU_SLOTS) * B_SLOTN, end = (h[s] >>> 2) + h[s + 1];
-    for (let i = h[s] >>> 2; i < end; i += 1 + (h[i] >>> 8)) {
-      const op = h[i] & 255;
+    const h = M.HEAPU32, u8 = M.HEAPU8, s = box + B_SLOT + (done % GPU_SLOTS) * B_SLOTN, blob = h[s + 8], end = (h[s] >>> 2) + h[s + 1];
+    for (let i = h[s] >>> 2; i < end;) {
+      const op = h[i] & 255, a = i + 1;
+      i = a + (h[i] >>> 8);
       if (op === GPU_PRESENT) asked.shown++;
-      else if (op === GPU_READ) asked.reads++;
-      else if (op === GPU_QUERY && h[i + 2]) { if (h[i + 2] === 1) writeGuest32(h[i + 3], 1024); asked.queries++; }
+      else if (op === GPU_READ) {
+        if (ownStore) {
+          const id = h[a], level = h[a + 1], layer = h[a + 2], w = h[a + 3], th = h[a + 4], pitch = h[a + 5], dst = h[a + 6];
+          if (!ownStore.readBuf(id, w, th, u8, dst)) ownStore.readTex(id, level, layer, th, pitch, u8, dst);
+        }
+        asked.reads++;
+      } else if (op === GPU_QUERY && h[a + 1]) {
+        if (h[a + 1] === 1) writeGuest32(h[a + 2], 1024);
+        asked.queries++;
+      } else if (op === GPU_TEXTURE) {
+        const f = GF[h[a + 4]]; if (f) ownTexBc.set(h[a], !!f[2]);
+      } else if (op === GPU_CUBE) {
+        const f = GF[h[a + 3]]; if (f) ownTexBc.set(h[a], !!f[2]);
+      } else if (op === GPU_VOLUME) {
+        const f = GF[h[a + 5]]; if (f) ownTexBc.set(h[a], !!f[2]);
+      } else if (op === GPU_FREE) {
+        if (ownStore) ownStore.freeId(h[a]);
+        ownTexBc.delete(h[a]);
+      } else if (op === GPU_OWN_STORE && ownStore) {
+        ownStore.putBuf(h[a], h[a + 1], u8, blob + h[a + 2]);
+      } else if (op === GPU_OWN_RESTORE && ownStore && h[a + 3] >= 2) {
+        ownIndex(h, a);
+      } else if (op === GPU_TEXDATA && ownStore && (h[a + 2] & 0x10000)) {
+        const id = h[a], level = h[a + 1], layer = h[a + 2] & 0xffff, w = h[a + 5], th = h[a + 6], d = Math.max(1, h[a + 7]), bpr = h[a + 8], p = blob + h[a + 9];
+        const rows = ownTexBc.get(id) ? Math.ceil(th / 4) : th;
+        const byteLen = Math.min(bpr * rows * d, u8.byteLength - p);
+        ownStore.putTex(id, level, layer, w, th, bpr, u8, p, byteLen);
+      }
     }
     Atomics.store(M.HEAP32, box + B_DONE, done + 1); ringNotify(M.HEAP32, box, B_DONE);
     postAnswered();
@@ -4792,10 +6576,11 @@ async function openGpu(M, canvas, report, onFirst, opts) {
             const tw = performance.now();
             try {
               const all = Promise.all(waits);
-              if (PIPE_BUDGET === Infinity) await all;
-              else { let tm; await Promise.race([all, new Promise(f => { tm = setTimeout(f, PIPE_BUDGET); })]); clearTimeout(tm); }
+              if (PIPE_BUDGET === Infinity) await onAbort.wait(all);
+              else if (firstFrame && PIPE_BUDGET > 0 && PIPE_BUDGET < 16) await bootPipeWait(all, PIPE_BUDGET);
+              else { let tm; await onAbort.wait(Promise.race([all, new Promise(f => { tm = setTimeout(f, PIPE_BUDGET); })])); clearTimeout(tm); }
             } finally { packetCompiling--; }
-            if (lost) return;                     // the packet stays in the ring for the next device
+            if (lost || stopped) return;          // the packet stays in the ring for the next device
             pk.pipewait = performance.now() - tw;
             task = performance.now();
             pcPump();
@@ -4804,7 +6589,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         const t0 = performance.now();
         if (feelOn) { feelCurPkt = { t_recv: pktRecv, t_run0: +(t0 + feelOffset).toFixed(3) }; feelCurPresRec = null; }
         run(done % GPU_SLOTS);
-        pktFreshKeys.clear(); pktParsedSh.clear(); pktParsedDl.clear(); pktDefer.clear();
+        pktFreshKeys.clear(); pktParsedSh.clear(); pktParsedDl.clear();
         const wasPresent = pk.present;
         const tEnd = performance.now();
         pk.ms = tEnd - t0;
@@ -4822,6 +6607,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         globalThis.RN_GPU_STATS = { ...pk };
         globalThis.RN_GPU_ONPACKET?.(pk);
         pumpDefer(1);
+        govDraws = wasPresent ? 0 : govDraws + pk.draws;
         for (const k in pk) pk[k] = 0;
         if (inWorker) {
           // Dedicated worker never blocks UI input: only yield at frame boundaries (or >12 ms) so rAF/mapAsync/onmessage run.
@@ -4831,6 +6617,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         }
         continue;
       }
+      if (ownStore?.drain()) { await yieldTask(); task = performance.now(); continue; }
       // Deferred new-pipeline builds run one per idle turn so a chapter's shader burst never blocks one frame loop.
       if (deferQ.length && deferActive < DEFER_MAX) {
         pumpDefer(1);
@@ -4848,7 +6635,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         continue;
       }
       if (shared && Atomics.waitAsync) {
-        if (await ringWaitAsync(h, box, seq)) task = performance.now();
+        if (await ringWaitAsync(h, box, seq, onAbort)) task = performance.now();
         continue;
       }
       if (canSyncWait) {
@@ -4856,15 +6643,33 @@ async function openGpu(M, canvas, report, onFirst, opts) {
         await yieldTask(); task = performance.now();
         continue;
       }
-      await new Promise(ok => setTimeout(ok, 2)); task = performance.now();
+      await onAbort.wait(new Promise(ok => setTimeout(ok, 2))); task = performance.now();
     }
   }
-  if (opts.restore) { restoreGen = Atomics.add(M.HEAP32, box + B_GEN, 1) + 1 >>> 0; }   // from here this device takes the packets
-  const ended = pump().catch(e => {
-    const h = M.HEAP32, seq = Atomics.load(h, box + B_SEQ), done = Atomics.load(h, box + B_DONE);
-    if (done !== seq) { Atomics.store(h, box + B_DONE, seq); ringNotify(h, box, B_DONE); }
-    report('STOP ' + (e?.message || e) + '\n' + (e?.stack || ''));
-  });
+  const stop = () => {
+    stopped = true;
+    onAbort.cancel();
+    flushPipeCache();
+    if (pcTimer) { clearTimeout(pcTimer); pcTimer = 0; }
+    if (rafTimer) { clearInterval(rafTimer); rafTimer = 0; }
+    if (paceTimer) { clearTimeout(paceTimer); paceTimer = 0; }
+    paceRafOn = false; paceHeld = null;
+    try { views(); Atomics.notify(M.HEAP32, box + B_SEQ); } catch {}
+  };
+  let ended;
+  if (lost) {
+    stop();
+    if (opts.restore) throw new Error('webgpu: device lost during recovery');
+    ended = Promise.resolve();
+  } else {
+    pumping = true;
+    if (opts.restore) { restoreGen = Atomics.add(M.HEAP32, box + B_GEN, 1) + 1 >>> 0; }   // from here this device takes the packets
+    ended = pump().catch(e => {
+      const h = M.HEAP32, seq = Atomics.load(h, box + B_SEQ), done = Atomics.load(h, box + B_DONE);
+      if (done !== seq) { Atomics.store(h, box + B_DONE, seq); ringNotify(h, box, B_DONE); }
+      report('STOP ' + (e?.message || e) + '\n' + (e?.stack || ''));
+    });
+  }
   const cacheStats = () => {
     let texBindsRefs = 0;
     for (const ks of texBinds.values()) texBindsRefs += ks.size;
@@ -4873,10 +6678,13 @@ async function openGpu(M, canvas, report, onFirst, opts) {
       warmSize: warm.size, modCacheSize: modCache.size, cachedPipes: pcKnown.size, cachedShaders: pcKnownS.size, cachedDecls: pcKnownD.size,
       liveTextures: res.size, liveBuffers: bufs.size, liveShaders: shaders.size, liveDecls: decls.size,
       livePipes, liveBinds, texBindsKeys: texBinds.size, texBindsRefs,
+      texBglsSize: texBgls.size, layoutsSize: layouts.size + dtLayouts.size, canonicalTexBgl,
       poolBuffers: pool.length, poolBytes, qByIdSize: qById.size, qOpenLen: qOpen.length, samplersSize: samplers.size,
       createdTextures, destroyedTextures, createdBuffers, destroyedBuffers, errors, acct,
-      pcQueueLen: pcQueue.length, pcRestLen: pcRest.length, pcInFlight,
-      deferQueueLen: deferQ.length, deferActive, gateHeldFrames: cumStats.gateHeldFrames || 0, gateReleases: cumStats.gateReleases || 0,
+      syncPipes, pipeLog: pipeLog.slice(-1500), helpers: helper ? helper.length : helper,
+      pcQueueLen: pcQueue.length, pcRestLen: pcRest.length, pcInFlight, pcCpuHot,
+      deferQueueLen: deferQ.length, deferActive, deferMax: DEFER_MAX, compileMs: Math.round(compileMs), scene: pcScene, gateHeldFrames: cumStats.gateHeldFrames || 0, gateReleases: cumStats.gateReleases || 0,
+      own: ownStore ? ownStore.stats() : null,
     };
   };
   const diagDump = () => {
@@ -4885,10 +6693,11 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     for (let i = 0; i < diagCount; i++) packets[i] = diagPkts[(start + i) % DIAG_CAP];
     return {
       adapter: `${adapter.info?.vendor || '?'} ${adapter.info?.architecture || ''}`.trim(),
-      features: requiredFeatures, presentMode, pipeMode, pipeBudget: PIPE_BUDGET, pll: opts.pll !== false, judder: { ...paceJudder },
+      features: requiredFeatures, presentMode, pipeMode, pipeBudget: PIPE_BUDGET, pll: opts.pll !== false, judder: { ...paceJudder }, govern: gov && { cap: gov.cap, slot: gov.slot, mid: gov.seen, rest: gov.rest },
       canvasBacking: { w: canvas.width, h: canvas.height },
       cols: diagCols, packets, spikes: diagSpikes.slice(), cacheStats: cacheStats(),
-      pipeUse: [...pipeUse].map(([k, ms]) => [fnv(k).toString(36), ms]),   // tools/gpu/seed_rank.mjs orders the seed with these
+      // by the names the seed knows: a device that runs other shader text has other hashes (compatHash)
+      pipeUse: (back => [...pipeUse].map(([k, ms]) => [fnv(k.split('|').map((x, i) => i < 2 ? back.get(x) || x : x).join('|')).toString(36), ms]))(new Map([...compatHash].map(([a, b]) => [b, a]))),   // tools/gpu/seed_rank.mjs orders the seed with these
     };
   };
   const feelControl = arg => {
@@ -4923,10 +6732,7 @@ async function openGpu(M, canvas, report, onFirst, opts) {
     prewarming: () => pcInFlight + pcQueue.length + deferQ.length + deferActive,
     pipesExport, seedExport, flushPipeCache, cacheStats, diagDump,
     feelControl, feelDump,
-    setCanvasSize,
-    stop: () => {
-      stopped = true; flushPipeCache();
-      if (rafTimer) clearInterval(rafTimer); clearTimeout(paceTimer); paceRafOn = false;
-    } };
+    setCanvasSize, setCpuPressure, setScene,
+    stop };
 }
 globalThis.startGpu = startGpu;

@@ -788,6 +788,8 @@
               emit('error', { modId: id, error: String(err) });
             });
             broadcastToWorkers(id, d.module, port1);
+          } else if (d.type === 'fault') {
+            emit('fault', { stack: d.stack });
           } else if (d.type === 'placeholder_hit') {
             emit('placeholder-hit', { modId: d.modId, slot: d.slot, thread: 'worker' });
           } else if (d.type === 'need_secondary') {
@@ -838,6 +840,11 @@
   // Worker thread: capture rnSplit payload from CMD_LOAD and rnSplitModules from CMD_RUN
   // strictly BEFORE Emscripten's self.onmessage handles CMD_LOAD / CMD_RUN.
   if (isWorker) {
+    // Page-side Worker 'error' drops e.error.stack (WASM function numbers/offsets). Send it first (maxpayne-re e1fb1c9).
+    globalThis.addEventListener('error', function (e) {
+      var st = e && e.error && e.error.stack;
+      if (st && portToMain) try { portToMain.postMessage({ type: 'fault', stack: String(st).slice(0, 1200) }); } catch (_) {}
+    });
     globalThis.addEventListener('message', function onWorkerSplitInit(e) {
       var d = e.data;
       if (!d || typeof d !== 'object') return;

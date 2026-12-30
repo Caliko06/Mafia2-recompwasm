@@ -39,7 +39,19 @@ with tempfile.TemporaryDirectory() as t:
     for name, (f, body) in NEEDLES.items():
         if run(name, {'ok.c': 'int y;\n', f: body}) == 0:
             print(f'selftest: planted {name} was NOT found'); bad += 1
+    def history(name, *who):       # a repository with one commit per identity
+        d = Path(t) / name; d.mkdir(); (d / 'ok.c').write_text('int j;\n')
+        g = ['git', '-C', str(d), '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false']
+        subprocess.run([*g, 'init', '-q'], check=True); subprocess.run([*g, 'add', '-A'], check=True)
+        for mail in who:
+            subprocess.run([*g, '-c', 'user.name=Some', '-c', 'user.email=' + mail, 'commit', '-q', '--allow-empty', '-m', 'x'], check=True)
+        return subprocess.run([sys.executable, str(HERE / 'opsec.py'), '--root', str(d), '--words', str(words)], capture_output=True).returncode
+    host = 'users.noreply.github.com'
+    if history('git-same', f'7+some@{host}', f'some@{host}') != 0: print('selftest: two addresses of one account FAILED'); bad += 1
+    if history('git-two', f'7+some@{host}', f'8+other@{host}') == 0: print('selftest: two accounts PASSED'); bad += 1
+    if history('git-real', J(['some', '@', 'mailhost.org'])) == 0: print('selftest: a real address PASSED'); bad += 1
+    if run('code', {'ok.js': 'f(j.lan?.url);\n'}) != 0: print('selftest: code read as a host name'); bad += 1
     if subprocess.run([sys.executable, str(HERE / 'opsec.py'), '--root', str(Path(t) / 'clean')], capture_output=True).returncode == 0:
         print('selftest: a run with no word list PASSED'); bad += 1
-print(f'opsec selftest: {len(NEEDLES) + 2 - bad} of {len(NEEDLES) + 2} ok')
+print(f'opsec selftest: {len(NEEDLES) + 6 - bad} of {len(NEEDLES) + 6} ok')
 sys.exit(1 if bad else 0)

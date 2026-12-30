@@ -379,8 +379,6 @@ function startInput(M, canvas, report, opts = {}) {
         }
       }
     }
-    const touch = globalThis.rnTouchPad;             // on-screen controls, shaped like a standard pad
-    if (touch?.connected) w3cByIdx.set(touch.index, touch);
     // Also expose WebHID-only pads if not already seen via W3C Gamepad API.
     const hidOnly = [];
     if (hidMgr && db) {
@@ -430,7 +428,7 @@ function startInput(M, canvas, report, opts = {}) {
           st.connected = false; st.gpIndex = -1; st.hidKey = ''; st.id = ''; st.key = '';
           st.w2 = st.w3 = st.w4 = st.prevBtns = 0;
           report?.(`input: gamepad ${slot} disconnected (${oldName})`);
-          if (oldName !== 'Touch controls') globalThis.rnShell?.toast?.(`Controller disconnected`);
+          globalThis.rnShell?.toast?.(`Controller disconnected`);
           opts.onPadChange?.();
         }
         continue;
@@ -571,9 +569,37 @@ function startInput(M, canvas, report, opts = {}) {
     })();
   }
 
+  // The game's menus know a mouse, not a finger. Their arrow goes by counts, one pixel of the game's picture each, and stops at its
+  // edges; a move on both axes at once counts twice (measured on the arrow in guest memory: 40,0 moves 40,0 and 10,10 moves 20,20). So a finger
+  // sends the arrow home to the corner and from there to its place. Every step waits until the game has taken the one before and shown a frame
+  // (up to 1.5 s: a menu that stood still 507 ms on an iPhone lost one press in three at 250 ms).
+  const step = async () => {
+    const h = heap32(), end = performance.now() + 1500, tick = () => new Promise(r => setTimeout(r, 4));
+    while ((Atomics.load(h, base + 2) || Atomics.load(h, base + 3) || Atomics.load(h, base) !== Atomics.load(h, base + 1)) && performance.now() < end) await tick();
+    for (const n = globalThis.RN_PACE?.n ?? 0; (globalThis.RN_PACE?.n ?? 0) === n && performance.now() < end;) await tick();
+  };
+  const move = (x, y) => { const h = heap32(); if (x) Atomics.add(h, base + 2, x); if (y) Atomics.add(h, base + 3, y); };
+  const finger = {
+    async point(clientX, clientY) {
+      const r = canvas.getBoundingClientRect(), at = (v, from, size, px) => Math.max(1, Math.min(px / 2 - 1, Math.round((v - from) / size * px / 2)));
+      if (!r.width || !r.height) return;
+      move(-8000, -8000); await step();
+      move(at(clientX, r.left, r.width, +canvas.dataset?.gameW || canvas.width), at(clientY, r.top, r.height, +canvas.dataset?.gameH || canvas.height)); await step();
+    },
+    async button(down) { send(0x80000000, down); await step(); },
+    async key(dik) { send(dik, true); await step(); send(dik, false); await step(); },
+    async slide(px, py = 0) {
+      const r = canvas.getBoundingClientRect();
+      const dx = Math.round(px / (r.width || 1) * (+canvas.dataset?.gameW || canvas.width));
+      const dy = py ? Math.round(py / (r.height || 1) * (+canvas.dataset?.gameH || canvas.height)) : 0;
+      move(dx, dy); await step();
+    },
+    wheel(notches) { Atomics.add(heap32(), base + 4, 120 * notches); },
+  };
+
   if (!globalThis.rnFeedback?.isOpen?.()) focusCanvas();
   const ctl = {
-    isExclusive, requestLock, exitLock, releaseAll, pollGamepads, openRemap, getPadStatus, hidMgr,
+    isExclusive, finger, requestLock, exitLock, releaseAll, pollGamepads, openRemap, getPadStatus, hidMgr,
     requestHid: () => hidMgr ? hidMgr.requestDeviceFromGesture() : Promise.resolve(0),
   };
   globalThis.rnPadCtl = ctl;

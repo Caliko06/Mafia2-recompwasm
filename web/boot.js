@@ -166,17 +166,59 @@ const bootFetch = (nativeFetch => async (input, init, tries = 3) => {
     await new Promise(ok => setTimeout(ok, 300 * (3 ** i)));
   }
 })(window.fetch.bind(window));
+// A whole file the boot cannot do without. bootFetch retries until the headers are in; a phone also cuts the body half way (the player
+// looks at another app, the Wi-Fi changes hands), and that rejects the read with "Load failed". Here the file is asked for again, once
+// the page is on screen and online. how: 'json' or 'arrayBuffer'. Gives { r, body }, body undefined when the server says no.
+async function bootFile(url, how, tries = 6) {
+  for (let i = 1; ; i++) {
+    const r = await bootFetch(url);
+    if (!r.ok) return { r };
+    try { return { r, body: await r[how]() }; }
+    catch (e) { if (i >= tries || e instanceof SyntaxError) throw e; }
+    while (document.hidden || navigator.onLine === false) await new Promise(ok => setTimeout(ok, 250));
+    await new Promise(ok => setTimeout(ok, 200 * i));
+  }
+}
+// Keep the exact engine source for this document. Emscripten starts both its initial and late pthreads
+// from currentScript.src; a late thread must work even if the HTTP cache or the network is gone.
+async function loadEngineScript(url) {
+  const { r, body } = await bootFile(url, 'arrayBuffer');
+  if (!r.ok) throw Error(`HTTP ${r.status} fetching ${url}`);
+  const src = URL.createObjectURL(new Blob([body], { type: 'application/javascript' }));
+  const script = document.createElement('script');
+  try {
+    await new Promise((resolve, reject) => {
+      script.onload = resolve;
+      script.onerror = () => reject(Error(`Could not load engine script ${url}`));
+      script.src = src;
+      document.head.append(script);
+    });
+    if (typeof Mafia2 !== 'function') throw Error(`Missing engine factory in ${url}`);
+  } catch (e) {
+    URL.revokeObjectURL(src);
+    throw e;
+  } finally {
+    script.remove();
+  }
+  // Keep the object URL alive for future pthreads. The browser releases it when the document is unloaded.
+}
+
 {
   const nativeFetch = window.fetch.bind(window);
   window.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input?.url || '';
-    const m = /\/out\/mafia2(\.deferred)?\.wasm(\?|$)/.exec(url);
+    const m = /\/out\/(?:small\/)?mafia2(\.deferred)?\.wasm(\?|$)/.exec(url);
     const key = m && (m[1] ? 'deferred' : 'primary');
     const method = (init?.method || (typeof input === 'object' && input?.method) || 'GET').toUpperCase();
     const r = key && method === 'GET' ? await bootFetch(input, init, 3) : await nativeFetch(input, init);
     if (!key || method !== 'GET' || !r.ok || !r.body || engineDl.mods[key]?.done) return r;
     const mod = engineDl.mods[key] = { got: 0, done: 0, start: performance.now() };
     if (key === 'primary') window.rnRum?.engine(r);
+    const ended = () => { mod.done = performance.now(); if (key === 'primary') window.rnRum?.mark('engine'); };
+    // Safari: count the bytes as they pass, never a clone. From 26.4 to 27.0 the clone's byte reader below kills the tab when it reaches the
+    // end (bugs.webkit.org 319189, fixed for 27.2): no iPhone or Mac on 26.5-27.0 reached a picture. It keeps no compiled code to lose.
+    if (/AppleWebKit/.test(navigator.userAgent) && !/Chrom(e|ium)\//.test(navigator.userAgent) && typeof TransformStream === 'function')
+      return new Response(r.body.pipeThrough(new TransformStream({ transform(c, out) { mod.got += c.byteLength; out.enqueue(c); }, flush: ended })), { status: r.status, headers: r.headers });
     // Count a clone and hand the browser's own response on: a Response made here has no cache entry behind it, and Chrome
     // then never stores the module's optimized code. One 64 KB buffer reads the whole clone: the default reader makes a new
     // one per chunk, 112 MB of garbage during the boot (renderer peak 400-521 MB against 339-350, 3 runs each, M4).
@@ -185,8 +227,7 @@ const bootFetch = (nativeFetch => async (input, init, tries = 3) => {
       let reader, buf = new Uint8Array(65536);
       try { reader = body.getReader({ mode: 'byob' }); } catch { reader = body.getReader(); buf = null; }   // no byte streams here
       for (let c; !(c = await reader.read(buf ?? undefined)).done;) { mod.got += c.value.byteLength; if (buf) buf = new Uint8Array(c.value.buffer); }
-      mod.done = performance.now();
-      if (key === 'primary') window.rnRum?.mark('engine');
+      ended();
     })().catch(() => {});
     return r;
   };
@@ -279,6 +320,7 @@ document.addEventListener('pointerdown', e => {
     focusGame();
   }
 });
+let jumpWait = 0;
 window.rnJumpChapter = spec => {
   const M = window.rnModule;
   const s = String(spec || '').trim();
@@ -287,7 +329,18 @@ window.rnJumpChapter = spec => {
   const bytes = new TextEncoder().encode(s.slice(0, 63));
   M.HEAPU8.set(bytes, ptr);
   M.HEAPU8[ptr + bytes.length] = 0;
-  const ok = Boolean(M._rn_chapter_jump());
+  // Every save fails while the player's profile has no name ([0x1ac0c54]+0x28, read at 0x11ca719 of mafia2.exe), and the game's own start
+  // names it. A jump asked for before that waits for the main menu, and Enter answers the screens on the way.
+  const u32 = a => M.HEAPU32[a >>> 2], named = () => { const m = u32(0x1ac0c54); return Boolean(m && M.HEAPU8[m + 0x28]); };
+  const atMenu = () => { const g = u32(0x1cbac28), s = g && u32(g + 0x48); return Boolean(s && u32(s + 8) === u32(0x1ab6390) && u32(s + 12) === u32(0x1ab6394)); };
+  clearTimeout(jumpWait);
+  let film = performance.now();
+  const later = () => { jumpWait = setTimeout(async () => {
+    if (named() && atMenu()) { M._rn_chapter_jump(); return; }
+    if (M._rn_scene?.() & 4) film = performance.now(); else if (!named() && performance.now() - film > 1500) await window.rnPadCtl?.finger.key(0x1c);      // the logos stay: rn_scene_skip called in their first half second left the game on black
+    later();
+  }, 400); };
+  const ok = named() ? Boolean(M._rn_chapter_jump()) : (later(), true);
   if (ok && !presented) { presented = true; setCard('gone'); }
   if (ok && chapterSel) {
     if ([...chapterSel.options].some(o => o.value === s)) chapterSel.value = s;
@@ -331,13 +384,13 @@ function parseResParam(v) {
 }
 // Two presets set the defaults; ?res= ?aa= ?af= ?fps= ?gpupresent= still override each knob.
 // quality (default): 1920x1080, SMAA 1x, 16x AF, display rate. perf (?preset=perf): 1280x720, AA off (no SMAA/FXAA targets),
-// 4x AF, a steady 30 fps (maintainer 2026-12-18: 30 fps without a single hitch beats an uneven 60 on light machines),
+// 4x AF, 30 fps to start; a computer then tries 60 and keeps it if frames arrive on time (OWNER 2026-12-27; phones stay at 30),
 // RN_FILECACHE_MB=48 (host file cache 160 -> 48 MiB) for 8 GB machines and integrated GPUs. A new profile starts with the game's
 // own APEX PhysX default (Off, RN_APEX_DEFAULT=0; Options still offers High) and no WebGPU PhysX device (RN_PHYSX_GPU=0); the
-// city warmer waits for 5 s without a demand read instead of 0.4 s, so it stays out of a traversal.
+// warmer waits for 5 s without a demand read instead of 0.4 s (1 s for a place the player is about to reach).
 const PRESETS = {
   quality: { res: '1080p', aa: 'smaa', af: '16', env: {} },
-  perf: { res: '720p', aa: '0', af: '4', fps: '30', env: { RN_FILECACHE_MB: '24', RN_DROP_MIP0: '1', RN_APEX_DEFAULT: '0', RN_PHYSX_GPU: '0' } },
+  perf: { res: '720p', aa: '0', af: '4', fps: '30', env: { RN_PARK: '1', RN_FILECACHE_MB: '24', RN_DROP_MIP0: '1', RN_APEX_DEFAULT: '0', RN_PHYSX_GPU: '0', RN_CUBEMAP_DIV: '1' } },
 };
 let presetName = qs.get('preset') === 'perf' ? 'perf' : 'quality', preset = PRESETS[presetName];
 const knob = k => qs.get(k) ?? preset[k];
@@ -369,17 +422,22 @@ if (aaSel) {
     location.href = next.toString();
   });
 }
-// Silent best-known defaults (maintainer v17/v18 runs): JIT-paced present, GPU PhysX, queued GPU.
+// Silent defaults: GPU PhysX, queued GPU and, on quality, one frame per screen refresh in order ('raf'), which is what the game itself asks
+// Direct3D for (interval 0). The JIT timer it replaces claimed 60 fps and showed 47 to 57 (census/FEEL_2026-12-28.md); ?gpupace=jit still asks for it.
 // Any explicit ?gpupresent= / ?gpupace= / ?jit=0 / ?physxgpu=0 / ?env=NAME=... still wins, for agents and A/B runs.
-const gpuPace = qs.get('gpupace') ?? (qs.has('gpupresent') || qs.get('jit') === '0' ? null : 'jit');
-let compatGpu = false;
-const ENV_DEFAULTS = { RN_GPU_QUEUED: '1', RN_PHYSX_GPU: qs.get('physxgpu') === '0' ? '0' : '1' };
+const gpuPace = qs.get('gpupace') ?? (qs.get('jit') === '1' ? 'jit' : null);
+let compatGpu = false, webglGpu = false;
+const forceWebGL = qs.get('gpu') === 'webgl2' || qs.get('webgl') === '1';
+// The player's language, as the game names its folders: the last one chosen in the game's menu (host/language.inc), else the browser's. host/files.c overlays the files of that language on the English ones;
+// a language whose files are not there plays in English, so nothing here lists which ones exist.
+globalThis.rnLang = (() => { try { return localStorage.getItem('rn-lang'); } catch { return null; } })() || (t => ({ cs: 'cz', es: 'spa' })[t] || t)((navigator.language || 'en').toLowerCase().split('-')[0]);
+const ENV_DEFAULTS = { RN_LANG: rnLang, RN_GPU_QUEUED: '1', RN_PHYSX_GPU: qs.get('physxgpu') === '0' ? '0' : '1' };
 if (presentSel) {
-  presentSel.value = gpuPace === 'jit' ? 'jit' : (qs.get('gpupresent') || 'paced');
+  presentSel.value = gpuPace === 'jit' ? 'jit' : (qs.get('gpupresent') || 'raf');
   presentSel.addEventListener('change', () => {
     const next = new URL(location.href);
     next.searchParams.delete('gpupresent'); next.searchParams.delete('gpupace');
-    if (presentSel.value !== 'jit') next.searchParams.set('gpupresent', presentSel.value);
+    if (presentSel.value === 'jit') next.searchParams.set('gpupace', 'jit'); else next.searchParams.set('gpupresent', presentSel.value);
     location.href = next.toString();
   });
 }
@@ -558,15 +616,29 @@ function startTelem(M) {
 // A part > 1 chapter jump has no start checkpoint (host/chapter.inc clears C_Game+0xd4), so a death asks the save manager
 // for a save that does not exist and the loading screen never ends. Write one with the engine's own SaveGame once the player
 // is alive in the world (census/regress-2026-12-17-c1.md: SaveGame(1) then a kill respawns on the spot). Once per jump.
+// Not while a cutscene or a script scene plays: a checkpoint written mid-scene restarts it, and after skipping the restarted
+// scene the picture stayed black (2026-12-25).
 let startCheckpoint = 0;
+function scenePlaying() {
+  const M = window.rnModule, H = M?.HEAPU8;
+  if (!H) return false;
+  const d = new DataView(H.buffer), u = a => d.getUint32(a, true), ok = p => p >= 0x10000 && p <= H.length - 0x18;
+  if (H[0x1cc8c84]) return true;                                 // script scene (skipscriptscene)
+  const m = u(0x1abe67c), head = ok(m) ? u(m + 0xc) : 0;         // CutsceneMgr and its std::map of loaded cutscenes
+  if (!ok(head)) return false;
+  let left = 256;
+  const walk = n => ok(n) && !H[n + 0x15] && left-- > 0 && ((ok(u(n + 0x10)) && (u(u(n + 0x10) + 0x10) & 1) === 1) || walk(u(n)) || walk(u(n + 8)));
+  return walk(u(head + 4));
+}
 function armStartCheckpoint() {
   clearInterval(startCheckpoint);
+  let tries = 36;                                                // 3 minutes of play; time inside a scene does not count
   const id = startCheckpoint = setInterval(async () => {
-    if (!globalThis.rnLua) return;
+    if (!globalThis.rnLua || scenePlaying()) return;
+    if (!tries--) { clearInterval(id); if (startCheckpoint === id) startCheckpoint = 0; return; }
     const r = await globalThis.rnLua('local p=game.game:GetActivePlayer() if not p or (p.health or 0)<=0 then return "wait" end game.game:SaveGame(1) return "saved"').catch(() => null);
     if (r && r.err === 0 && r.out === 'saved' && startCheckpoint === id) { clearInterval(id); startCheckpoint = 0; log('chapter: start checkpoint written (SaveGame)'); }
   }, 5000);
-  setTimeout(() => { clearInterval(id); if (startCheckpoint === id) startCheckpoint = 0; }, 180000);
 }
 function log(text) {
   console.log(text);
@@ -578,29 +650,13 @@ function log(text) {
   while (logPanel.childNodes.length > 500) logPanel.firstChild.remove();
   if (follow) logPanel.scrollTop = logPanel.scrollHeight;
 }
-// Players see a plain sentence, a short code and two actions; the raw reason goes to the log, the error
-// report (Save error report = rnReport) and, in dev mode, the error code line.
-function explain(reason) {
-  const r = String(reason || '');
-  const need = /REQ (\w+): (.*)/.exec(r);
-  if (need) return [need[1], need[1] === 'SAFELINK' ? 'Open Mafia II in a new tab' : 'This device can’t run Mafia II yet', need[2]];
-  if (/WebAssembly\.Memory|could not allocate memory/i.test(r))
-    return ['MEMORY', 'Not enough memory', 'Mafia II needs one block of 1.9 GB in a single tab. Use a 64-bit browser on a computer with 8 GB or more, and close other tabs.'];
-  if (/device lost/i.test(r))
-    return ['GPU', 'The graphics card stopped responding', 'Restart the game. If it happens again, update your graphics driver.'];
-  if (/WebGPU|navigator\.gpu|requestAdapter|GPUAdapter/i.test(r))
-    return ['GPU', 'Your browser can’t run Mafia II', 'This game needs WebGPU. Open it in the latest Chrome, Edge or Safari on a computer with a recent graphics card.'];
-  if (/COOP|COEP|crossOriginIsolated|Shared memory|SharedArrayBuffer/i.test(r))
-    return ['HOST', 'Mafia II can’t start here', 'This address isn’t set up to run the game. Open it from the game’s own link.'];
-  if (/Missing|HTTP 404|manifest|Failed to fetch|NetworkError/i.test(r))
-    return ['FILES', 'Game files didn’t load', 'Part of the game couldn’t be downloaded. Check your connection and restart.'];
-  if (/memory|Out of memory|Cannot enlarge|RangeError/i.test(r))
-    return ['MEMORY', 'Mafia II ran out of memory', 'Close other tabs or apps and restart the game.'];
-  return ['CRASH', 'Mafia II stopped', 'Something went wrong while running the game. Restarting usually fixes it.'];
-}
+// Players see what happened, why and what to do (web/crash.js); the raw reason goes to the log, the error report (Save error
+// report = rnReport) and, in dev mode, the error code line: stop() below.
+
 // The game's own Exit Game (ExitProcess(0), host/main.c exits 0): back to the title, like closing the game window.
 // #status 'stop' keeps Quick Resume from saving it and drops the last snapshot (web/snap.js), so Play boots fresh.
 function closed() {
+  window.rnCrash.disarm();
   log('Game closed');
   statusLine.dataset.state = 'stop';
   statusLine.textContent = 'CLOSED';
@@ -610,31 +666,36 @@ function closed() {
   setCard('closed');
   try { card?.focus({ preventScroll: true }); } catch {}
 }
+// Which engine this page runs; wantsSmallEngine() below explains the two.
+const ENGINE_KEY = 'rn-engine';
+let engineDir = '/out/';
+const rememberSmallEngine = () => { try { localStorage.setItem(ENGINE_KEY, 'small'); return localStorage.getItem(ENGINE_KEY) === 'small'; } catch { return false; } };
 function stop(reason) {
   if (card?.dataset.state === 'closed') return;   // teardown noise after a clean exit
   const halt = [...logPanel.childNodes].reverse().find(n => n.textContent.startsWith('STOP '));
   if (halt) reason = halt.textContent.split(' context ')[0];
+  // Program files of two releases in one page (the version cookie moved while it loaded: a release spreading over the edge, a second
+  // tab), or a thread's script lost on the way. The engine cannot start; one reload gets a whole release. Once a minute at most, so
+  // a real fault still shows its card.
+  if (stop.reloading) return;                     // every thread reports it
+  if (!presented && /LinkError|the worker did not start/.test(reason)) {
+    let last = Date.now(); try { last = +sessionStorage.getItem('rn-mixed') || 0; sessionStorage.setItem('rn-mixed', Date.now()); } catch {}
+    if (Date.now() - last > 60000) { stop.reloading = true; window.rnRum?.fail('MIXED', reason); window.rnCrash.disarm(); setTimeout(() => location.reload(), 1500); return; }
+  }
+  // The browser refused the full engine's reservation: come back once with the small one instead of an error card.
+  if (!presented && engineDir === '/out/' && qs.get('engine') !== 'full' && /WebAssembly\.Memory|could not allocate memory/i.test(reason)) {
+    let tried = true; try { tried = localStorage.getItem(ENGINE_KEY) === 'small'; } catch {}
+    if (!tried && rememberSmallEngine()) { stop.reloading = true; window.rnRum?.fail('MEMORY', reason); window.rnCrash.disarm(); setTimeout(() => location.reload(), 300); return; }
+  }
   log('Stopped • ' + reason);
-  statusLine.dataset.state = 'stop';
-  statusLine.textContent = 'HALT';
-  if (!card || card.dataset.state === 'error') return;
-  const [code, title, body] = explain(reason);
-  window.rnRum?.fail(code);
-  document.querySelector('#errTitle').textContent = title;
-  document.querySelector('#errBody').textContent = body;
-  document.querySelector('#errCode').textContent = isDev() ? `${code} · ${String(reason).slice(0, 160)}` : `Error ${code}`;
-  card.dataset.state = 'error';
-  document.body.classList.add('card-up');
+  if (!window.rnCrash.show(reason, { dev: isDev() })) return;
   if (document.pointerLockElement) (inputCtl?.exitLock ? inputCtl.exitLock() : document.exitPointerLock?.());
   if (errQuickLoad) {
     errQuickLoad.hidden = true;
     window.rnSnap?.hasQuickSave?.().then(ok => { if (ok) errQuickLoad.hidden = false; }).catch(() => {});
   }
-  try { document.querySelector('#errReload')?.focus({ preventScroll: true }); } catch {}
 }
-document.querySelector('#errReload')?.addEventListener('click', () => location.reload());
 errQuickLoad?.addEventListener('click', () => { window.rnSnap?.quickLoad?.(); });
-document.querySelector('#errReport')?.addEventListener('click', () => { window.rnReport().catch(e => log('diag failed: ' + e)); });
 
 // ---- Save States Drawer (F6) & Save Anywhere hotkeys (F5/F8/F9) ----
 let snapThumbUrls = [];
@@ -766,59 +827,77 @@ addEventListener('keydown', e => {
     window.rnSnap.quickLoad();
   }
 }, true);
-addEventListener('error', e => stop(e.message));
-addEventListener('unhandledrejection', e => stop(String(e.reason)));
+// A slip of the page while the game is on screen (a lost pointer capture, a refused fullscreen or pointer lock) is not the game's
+// end: it stopped 5 Android players on 2026-12-23. Engine and boot errors still stop.
+const pageSlip = e => e instanceof DOMException && window.RN_PACE?.n > 0 && /^(InvalidState|NotAllowed|NotFound|Abort|Security|WrongDocument)Error$/.test(e.name) && (log('page: ' + e), true);
+// The game runs in its workers, not in the page: an error of the page's own ends the game only if the pictures stop with it (an engine call
+// that failed here leaves its thread waiting). In the field data 11 of 352 played Windows loads of main1222fb drew on behind the error card.
+function pageFault(why) {
+  const n = window.RN_PACE?.n;
+  if (!n) return stop(why);                        // still loading: nothing else would say it
+  log('page: ' + why);
+  setTimeout(() => { if (document.hidden) pageFault(why); else if (window.RN_PACE.n - n <= 10) stop(why); }, 3000);
+}
+addEventListener('error', e => { if (!pageSlip(e.error)) pageFault(e.message); });
+addEventListener('unhandledrejection', e => { if (pageSlip(e.reason)) e.preventDefault(); else pageFault(String(e.reason)); });
 
-// A guest thread that dies takes the game with it; say why (ignore handled worker fallback errors).
+// A guest thread that dies takes the game with it; say why (ignore handled worker fallback errors). 5 of the 11 stops of
+// main1224s with a reason said only "Worker error": name the script and the line, and tell a script that never arrived
+// (a plain Event, no ErrorEvent: the download failed) from one that crashed.
+// Only the engine's own threads can end the game. A worker the game lives without says so where it is made, { helper: true }: whoever made it
+// hears the error and the game plays on (2026-12-26: a full disk ended the epoch log, and its closing workers put the error card over a live game).
 window.Worker = class extends Worker {
   constructor(url, opts) {
     super(url, opts);
-    this.addEventListener('error', e => { if (!e.defaultPrevented) stop(e.message || 'Worker error'); });
+    const file = opts?.name === 'em-pthread' ? 'mafia2.js' : String(url).split(/[?#]/)[0].split('/').pop().slice(0, 40);
+    this.addEventListener('error', e => {
+      if (opts?.helper) { e.preventDefault(); return log(`helper ${file}: ${e.message || 'did not load'}`); }
+      if (e.defaultPrevented) return;
+      if (!(e instanceof ErrorEvent)) return stop(`Failed to fetch ${file}: the worker did not start`);
+      stop(`${e.message || 'Worker error'} (${file}:${e.lineno || 0})`);
+    });
   }
 };
 
-// What has no fallback, named one by one before anything is downloaded.
+function probeWebGL2() {
+  return window.rnCrash?.probeWebGL2?.({ allowSoftware: qs.get('allowsw') === '1' }) || null;
+}
+
+// What has no fallback, named one by one before anything of the game is downloaded.
 async function requirements() {
+  const syncErr = window.rnCrash.syncNeed();
+  if (syncErr) throw Error(syncErr.replace(/^Error:\s*/, ''));
   const no = (code, text) => { throw Error(`REQ ${code}: ${text}`); };
-  if (!isSecureContext) no('HTTPS', 'This address is not secure, so the browser hides the graphics and memory the game needs. Open the https:// address, or localhost.');
-  // What the visitor can do about graphics depends on the machine: say that, not a list of every browser.
-  const ua = navigator.userAgent, ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1), edge = /Edg\//.test(ua);
+  const ua = navigator.userAgent, ios = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1), edge = /Edg\//.test(ua), opr = /OPR\//.test(ua);
   const win = /Windows/.test(ua), firefox = /Firefox\//.test(ua), safari = isWebKit && /Macintosh/.test(ua);
-  const inApp = /FBAN|FBAV|Instagram|Line\/|MicroMessenger|Twitter|LinkedInApp|Musical_ly|BytedanceWebview|;\s*wv\)/i.test(ua);
+  const inApp = window.rnCrash.inApp();
   const INAPP_MSG = 'Open this link in Chrome, Edge, or Safari — in-app browsers block the graphics and memory Mafia II needs.';
-  // A 32-bit browser has no ~2 GB contiguous block to give. Chrome's user agent says Win64 even then; only the client hints tell.
-  const bits = await navigator.userAgentData?.getHighEntropyValues?.(['bitness', 'wow64']).catch(() => null);
+  const ask = async o => { try { return navigator.gpu ? await navigator.gpu.requestAdapter(o) : null; } catch { return null; } };
+  // Reuse adapter + client-hints probes started at t=0 in index.html (0 ms wait on valid machines).
+  const bitsP = window.__rnBitsP || (win ? navigator.userAgentData?.getHighEntropyValues?.(['bitness', 'wow64']).catch(() => null) : Promise.resolve(null));
+  const adapterP = forceWebGL || !navigator.gpu ? Promise.resolve(null) : (window.__rnAdapterP || (async () => (qs.get('gpucompat') === '1' && await ask({ featureLevel: 'compatibility' })) ||
+    await ask({ powerPreference: 'high-performance' }) || await ask() || await ask({ featureLevel: 'compatibility' }))());
+  const [bits, adapter] = await Promise.all([bitsP, adapterP]);
   if (win && (bits?.wow64 || bits?.bitness === '32' || /WOW64/.test(ua)))
     no('BITS', `This is a 32-bit browser, and the game needs nearly 2 GB of memory in one tab. Install the 64-bit version of ${firefox ? 'Firefox' : edge ? 'Edge' : 'Chrome'} and open this page there.`);
-  const IOS = 'WebGPU is unavailable in this browser. Update to iOS/iPadOS 26 (Safari 26) and turn off Lockdown Mode for this site, or open on a desktop computer.';
-  if (!navigator.gpu) no('WEBGPU', inApp ? INAPP_MSG
-    : ios ? IOS
-    : firefox ? `This Firefox has no WebGPU${win ? '. Update it to version 141 or later, or open' : ' on this computer. Open'} this page in Chrome or Edge.`
-    : safari ? 'This Safari has no WebGPU. Update to Safari 26 or later, and if Lockdown Mode is on, turn it off for this site (Safari > Settings > Websites). Chrome also works.'
-    : 'This browser has no WebGPU. Use a current Chrome or Edge, Safari 26 or later, or Firefox 141 or later on Windows.');
-  // iOS/macOS 27 "Enhanced Security": Safari opens some links (from an http page or redirect, or a text from an unknown number) in
-  // a process with no JIT. Its one visible sign: isolated page, but no SharedArrayBuffer global (tools/phone/enhanced_security.mjs).
-  // Reload and links keep the mode; only an address the player opens from Safari's own UI leaves it (bugs.webkit.org 330891).
-  if (isWebKit && crossOriginIsolated && typeof SharedArrayBuffer === 'undefined')
-    no('SAFELINK', `This link opened in the browser’s protected mode, which is too slow for the game. Open a new tab and type ${location.host}. Reloading this page does not help.`);
-  if (!crossOriginIsolated || typeof SharedArrayBuffer === 'undefined')
-    no('THREADS', inApp ? INAPP_MSG
-      : (location.hostname === 'localhost' || location.hostname === '127.0.0.1' || isDev())
-        ? 'Shared memory is off: the server must send the COOP and COEP headers (tools/share.sh and tools/serve_demo.py do).'
-        : 'Shared memory is off in this browser. Open this link directly in Chrome, Edge, Firefox, or Safari (not inside an app or embedded frame).');
-  if (typeof WebAssembly === 'undefined') no('WASM', 'WebAssembly is turned off in this browser. Lockdown Mode and strict security settings do that: allow this site, then reload.');
-  // (func (result v128) i32.const 0, i8x16.splat)
-  if (!WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 8, 1, 6, 0, 65, 0, 253, 15, 11])))
-    no('SIMD', 'This browser cannot run WebAssembly SIMD. Update it.');
-  // Each step answers null instead of throwing: a browser that rejects an option (featureLevel) still gets the next step.
-  const ask = async o => { try { return await navigator.gpu.requestAdapter(o); } catch { return null; } };
-  const adapter = (qs.get('gpucompat') === '1' && await ask({ featureLevel: 'compatibility' })) ||
-    await ask({ powerPreference: 'high-performance' }) || await ask() || await ask({ featureLevel: 'compatibility' });
+  if (forceWebGL || !adapter) {
+    const glInfo = probeWebGL2();
+    if (glInfo) {
+      webglGpu = true;
+      log(`gpu fallback: WebGL2 (${glInfo.renderer || 'hardware'})` + (forceWebGL ? ' [forced]' : !navigator.gpu ? ' [no navigator.gpu]' : ' [no WebGPU adapter]'));
+      return glInfo;
+    }
+    if (!navigator.gpu) no('WEBGPU', inApp ? INAPP_MSG
+      : ios ? 'WebGPU is unavailable in this browser. Update to iOS/iPadOS 26 (Safari 26) and turn off Lockdown Mode for this site, or open on a desktop computer.'
+      : firefox ? `This Firefox has no WebGPU${win ? '. Update it to version 141 or later, or open' : ' on this computer. Open'} this page in Chrome or Edge.`
+      : safari ? 'Safari on this Mac has no WebGPU: it comes with macOS 26, not with a Safari update. Open this page in Chrome or Edge. Already on macOS 26? Turn off Lockdown Mode for this site (Safari > Settings > Websites).'
+      : 'This browser has no WebGPU. Use a current Chrome or Edge, Safari 26 or later, or Firefox 141 or later on Windows.');
+  }
   // A compatibility-mode adapter (or ?gpucompat=1, which tests that path on any GPU): the shaders do the sRGB conversions.
-  compatGpu = qs.get('gpucompat') === '1' || (!!adapter && 'maxStorageBuffersInVertexStage' in adapter.limits && !adapter.features.has('core-features-and-limits'));
+  compatGpu = !webglGpu && (qs.get('gpucompat') === '1' || (!!adapter?.limits && 'maxStorageBuffersInVertexStage' in adapter.limits && !adapter.features?.has('core-features-and-limits')));
   if (!adapter) no('GPU', inApp ? INAPP_MSG
-    : ios ? IOS
-    : /Windows/.test(ua) && /Chrome\//.test(ua) ? `Graphics acceleration is off or the graphics driver is blocked. Turn on “Use graphics acceleration when available” in ${edge ? 'edge' : 'chrome'}://settings/system, quit all browser windows completely and reopen, avoid Remote Desktop/VMs, and update the graphics driver if it still fails.`
+    : ios ? 'WebGPU is unavailable in this browser. Update to iOS/iPadOS 26 (Safari 26) and turn off Lockdown Mode for this site, or open on a desktop computer.'
+    : /Windows/.test(ua) && /Chrome\//.test(ua) ? `Graphics acceleration is off or the graphics driver is blocked. Turn on “Use graphics acceleration when available” in ${edge ? 'edge' : opr ? 'opera' : 'chrome'}://settings/system, quit all browser windows completely and reopen, avoid Remote Desktop/VMs, and update the graphics driver if it still fails.`
     : safari ? 'Safari found no graphics card it can use. A virtual machine has none: open this page on the Mac itself, or try Chrome.'
     : firefox ? 'Firefox found no graphics card it can use for WebGPU. Update the graphics driver, or open this page in Chrome or Edge.'
     : 'WebGPU found no graphics adapter. Turn on hardware acceleration in the browser and update the graphics driver.');
@@ -832,20 +911,43 @@ function isIntegratedNonAppleGpu(textOrAdapter) {
   if (!text || /\barc\b|apple/.test(text)) return false;
   return /(intel|qualcomm|adreno|mali|powervr|imagination|uhd graphics|iris|hd graphics|radeon(\(tm\))?\s+graphics|radeon\s+(vega|610m|680m|740m|760m|780m|880m|890m))/.test(text);
 }
+// A phone or tablet, whatever its GPU says. A desktop matches none of these three tests.
+const phoneClass = () => matchMedia('(pointer: coarse) and (hover: none)').matches || /iPhone|iPad|Android/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// Two engines of the same commit: /out/ reserves 1,792 MiB, /out/small/ 1,088 MiB (tools/ship.sh small; DS6 guest window 704 MiB + 384 MiB host). Decided
+// before any download, so a small machine never fetches the big one. A machine whose tab was killed or refused the reservation
+// remembers it. ?engine=small|full forces one. A server without /out/small/ gives the full engine.
+function wantsSmallEngine() {
+  const asked = qs.get('engine');
+  if (asked) return asked === 'small';
+  try { if (localStorage.getItem(ENGINE_KEY) === 'small') return true; } catch {}
+  return phoneClass() || (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory < 8);
+}
+// Weak fill-rate GPUs that miss 30 fps at 720p in field RUM (Intel gen-9: 3/75 fluid, p50=34-43 ms, p95=52 ms;
+// gen-8: 0/3; Mali Bifrost: 0/3). Dropping to native 960x540 cuts pixel/fill-rate load 43.75% without touching quality.
+function isWeakPerfGpu(adapter) {
+  const info = adapter?.info || {};
+  const text = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ').toLowerCase();
+  if (adapter?.isFallbackAdapter || info.isFallbackAdapter || /swiftshader|llvmpipe|software|microsoft basic/.test(text)) return true;
+  if (adapter?.limits && 'maxStorageBuffersInVertexStage' in adapter.limits && !adapter.features?.has('core-features-and-limits')) return true;
+  if (/\bintel\b/.test(text) && /\bgen-[789]\b/.test(text)) return true;
+  return /\b(bifrost|midgard)\b|\badreno-5/.test(text);
+}
 async function autoPreset(adapter) {
   const info = adapter?.info || {};
   const text = [info.vendor, info.architecture, info.device, info.description].filter(Boolean).join(' ').toLowerCase();
   const cores = navigator.hardwareConcurrency || 0, mem = navigator.deviceMemory;
   // A phone or tablet takes 720p whatever its GPU says: the tests below let an iPhone (Apple GPU, which the integrated test
   // excludes; 6 cores; no navigator.deviceMemory on Safari) through to 1080p, and a phone's tab budget is ~1.5 GB of WebContent
-  // (tools/phone/README.md). A desktop matches none of these three tests.
-  if (matchMedia('(pointer: coarse) and (hover: none)').matches || /iPhone|iPad|Android/.test(navigator.userAgent) ||
-      (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
+  // (tools/phone/README.md).
+  if (phoneClass())
     return ['perf', 'phone-class device'];
+  if (adapter?.webgl2)
+    return ['perf', 'WebGL2 renderer'];
   if (adapter?.isFallbackAdapter || info.isFallbackAdapter || /swiftshader|llvmpipe|software|microsoft basic/.test(text))
     return ['perf', 'software adapter'];
   // Chrome hands out a compatibility-mode adapter (D3D11, OpenGL ES) only to GPUs it will not run core WebGPU on.
-  if (adapter && 'maxStorageBuffersInVertexStage' in adapter.limits && !adapter.features.has('core-features-and-limits'))
+  if (adapter?.limits && 'maxStorageBuffersInVertexStage' in adapter.limits && !adapter.features?.has('core-features-and-limits'))
     return ['perf', 'compatibility-mode adapter'];
   if (typeof mem === 'number' && mem < 8) return ['perf', `${mem} GB of memory`];
   if (cores && cores <= 4) return ['perf', `${cores} CPU threads`];
@@ -904,6 +1006,15 @@ async function autoPreset(adapter) {
 }
 
 async function boot() {
+  // The tab was killed while playing: say so before loading it all again, or a phone falls into a crash loop. Restart boots.
+  // With an epoch log (web/epoch.js) the first time goes straight back into the game instead.
+  const lost = window.rnCrash.wasKilled && !await epochAfterKill();
+  if (lost) rememberSmallEngine();
+  if (lost && !agentMode) return stop('KILLED while the game was on screen');
+  // Verify requirements (sync + client hints + WebGPU adapter) before starting any game download (boot.pack, /img/*, wasm, pipe_seed).
+  let adapter;
+  try { adapter = await requirements(); } catch (e) { return stop(String(e)); }
+  if (!agentMode) window.rnCrash.arm();
   // Start every independent boot fetch/worker before the first await: the wasm shards compile while requirements,
   // auto-preset, Quick Resume, saves, images and the pack stream run, instead of after them (serial waterfall).
   const canvas = document.querySelector('#screen');
@@ -911,31 +1022,43 @@ async function boot() {
   const byoP = hostedP.then(h => h ? null : byoPick(card)).then(v => ({ ok: true, v }), e => ({ ok: false, e }));
   // The boot's reads in one download (tools/boot_pack.py; mafia2.cc serves it, serve_demo.py --pack), started now so it
   // runs beside the compile. No /boot.pack on the server: every read is a range fetch as before. ?pack=0 turns it off.
-  const packWorker = qs.get('pack') !== '0' ? startPack('/boot.pack') : undefined;
-  const loadScript = (src, tries = 3) => new Promise((resolve, reject) => {
-    const go = i => {
-      const s = document.createElement('script');
-      s.src = i ? `${src}${src.includes('?') ? '&' : '?'}r=${i}` : src;
-      s.onload = resolve;
-      s.onerror = () => {
-        s.remove();
-        if (i + 1 < tries) setTimeout(() => go(i + 1), 300 * (3 ** i));
-        else reject(Error(`Missing ${src}. Run build_wasm.py --mode full.`));
-      };
-      document.head.append(s);
-    };
-    go(0);
+  // A second pack holds what the entry reads from the menu to its first street (tools/street.<entry>.req, tools/boot_pack.py --packs): it downloads behind the first one,
+  // while the legal screen, the logos and the menu run. ?chapter= names it; the main menu has the files every entry reads.
+  // /packs.json lists what this server has (serve_demo.py --packs); without it, /boot.pack alone, as before.
+  let presetKnown, engineHere;
+  const presetKnownP = new Promise(ok => { presetKnown = ok; }), engineHereP = new Promise(ok => { engineHere = ok; });
+  const packListP = bootFetch('/packs.json').then(r => r.ok ? r.json() : []).catch(() => []);
+  const packsP = Promise.all([packListP, presetKnownP]).then(([list]) => {
+    const has = name => list.includes(name);
+    const lean = presetName === 'perf' && qs.get('lean') !== '0' && !/RN_DROP_MIP0/.test(location.search) && has('boot.lean.pack') ? '.lean' : '';
+    const entry = /^\s*(free|\d+)/.exec(qs.get('chapter') || '')?.[1] || 'menu', street = `street.${entry}${lean}.pack`;
+    return { packs: [`/boot${lean}.pack`, ...(qs.get('street') !== '0' && has(street) ? ['/' + street] : [])], lean: Boolean(lean) };
   });
-  const readyP = loadScript('/out/mafia2.js').then(() => ({ ok: true }), e => ({ ok: false, e }));
-  const imageManifestP = bootFetch('/out/images.json').then(async manifest => {
-    if (!manifest.ok) throw Error('Missing guest image manifest');
-    return manifest.json();
+  const packWorker = qs.get('pack') !== '0' ? startPack(packsP, engineHereP) : undefined;
+  // publish.py tags the exact uploaded bytes, including Brotli. Local and older pages have no tags.
+  const outTags = JSON.parse(document.querySelector('meta[name="m2-out"]')?.content || 'null');
+  const outUrl = path => rnProgram(path) + (outTags?.[path] ? '?v=' + outTags[path] : '');
+  const preferSmall = wantsSmallEngine();
+  const engineP = (async () => {
+    if (preferSmall) {
+      try { await loadEngineScript(outUrl('/out/small/mafia2.js')); engineDir = '/out/small/'; }
+      catch { log('small engine not on this server, using the full one'); }
+    }
+    if (engineDir === '/out/') await loadEngineScript(outUrl('/out/mafia2.js'));
+    log(`engine ${engineDir === '/out/' ? 'full, 1792 MiB' : 'small'}`);
+    return engineDir;
+  })();
+  globalThis.rnEngineDirP = engineP.catch(() => '/out/').then(rnProgram);   // web/snap.js: a snapshot belongs to the engine that wrote it
+  const readyP = engineP.then(() => ({ ok: true }), e => ({ ok: false, e }));
+  const imageManifestP = bootFile(outUrl('/out/images.json'), 'json').then(manifest => {
+    if (!manifest.r.ok) throw Error('Missing guest image manifest');
+    return manifest.body;
   });
   const imagesP = (async () => {
     const names = await imageManifestP;
     return Promise.all(names.map(async name => {
-      const r = await bootFetch('/img/' + encodeURIComponent(name.split('/').pop()));
-      if (r.ok) return [name, new Uint8Array(await r.arrayBuffer())];
+      const { r, body } = await bootFile('/img/' + encodeURIComponent(name.split('/').pop()), 'arrayBuffer');
+      if (body) return [name, new Uint8Array(body)];
       const byoR = await byoP;
       if (byoR.ok) {
         const own = byoR.v?.images?.[name.split('/').pop()];
@@ -949,28 +1072,29 @@ async function boot() {
   //   ?split=after-primary (default) | after-present | lazy | eager | 0
   const splitFlag = qs.get('split');
   const splitMode = splitFlag && splitFlag !== '1' ? splitFlag : 'after-primary';
-  const splitManifestP = splitFlag === '0'
+  const splitManifestP = splitFlag === '0' || (outTags && !outTags['/out/split.json'])
     ? Promise.resolve(null)
-    : bootFetch('/out/split.json').then(r => r.ok ? r.json() : null).catch(() => null);
+    : bootFetch(outUrl('/out/split.json')).then(r => r.ok ? r.json() : null).catch(() => null);
   // Kick off pipeline seed fetch in parallel with WASM compilation (default /out/pipe_seed.json if present; ?pipeseed=0 disables).
   const seedParam = qs.get('pipeseed');
-  const seedUrl = seedParam === '0' ? null : (seedParam || '/out/pipe_seed.json');
+  const seedUrl = seedParam === '0' ? null : (seedParam || outUrl('/out/pipe_seed.json'));
   const pipeSeedP = seedUrl
-    ? bootFetch(seedUrl).then(r => (r.ok ? r.json() : null)).catch(() => null)
+    ? bootFile(seedUrl, 'json').then(f => f.body ?? null).catch(() => null)
     : Promise.resolve(null);
   // ?snap=save:<name> / ?snap=load:<name>: snapshot in OPFS (web/snap.js, host/snap.c).
   const snapP = snapPrepare(qs, log).then(v => ({ ok: true, v }), e => ({ ok: false, e }));
   // Persistent saves & profiles in OPFS (Chrome + Safari) with IndexedDB fallback; ?saves=server opts into dev server.
   const saveStoreP = (qs.get('saves') !== 'server' && typeof openSaveStore === 'function' ? openSaveStore(log) : Promise.resolve(null))
     .then(v => ({ ok: true, v }), e => ({ ok: false, e }));
-  const requirementsP = requirements().then(adapter => ({ ok: true, adapter }), e => ({ ok: false, e }));
 
-  const splitManifest = splitFlag === '0' ? null : await splitManifestP;
+  // Only small builds can fall back to another directory, so wait for that decision alone.
+  const primaryDir = preferSmall ? await engineP : '/out/';
+  const splitManifest = primaryDir === '/out/' ? await splitManifestP : null;
   engineDl.total = (splitManifest?.primaryBytes || 0) + (splitManifest?.secondaryBytes || 0);
   const splitInfo = splitManifest && splitFlag !== '0' ? {
-    primaryUrl: '/out/' + (splitManifest.primary || 'mafia2.wasm') +
+    primaryUrl: rnProgram('/out/') + (splitManifest.primary || 'mafia2.wasm') +
       (splitManifest.primarySha256 ? '?v=' + splitManifest.primarySha256.slice(0, 12) : ''),
-    secondaryUrl: '/out/' + (splitManifest.secondary || 'mafia2.deferred.wasm') +
+    secondaryUrl: rnProgram('/out/') + (splitManifest.secondary || 'mafia2.deferred.wasm') +
       (splitManifest.secondarySha256 ? '?v=' + splitManifest.secondarySha256.slice(0, 12) : ''),
   } : null;
   const compileWasm = async url => {
@@ -997,7 +1121,8 @@ async function boot() {
   };
   // Both shards stream and compile from here, concurrent with the rest of boot. The secondary is only precompiled
   // for the default after-primary/eager modes (?split=lazy and after-present keep their deferred network start).
-  const prePrimaryP = splitInfo ? compileWasm(splitInfo.primaryUrl) : null;
+  const primaryUrl = splitInfo?.primaryUrl || outUrl(primaryDir + 'mafia2.wasm');
+  const prePrimaryP = compileWasm(primaryUrl);
   const preSecondaryP = splitInfo && (splitMode === 'after-primary' || splitMode === 'eager')
     ? compileWasm(splitInfo.secondaryUrl) : null;
   const rnSplit = splitInfo ? {
@@ -1019,24 +1144,33 @@ async function boot() {
         log(`Split secondary [${d.modId}] instantiated on ${d.thread}, deferred code live`);
       } else if (type === 'placeholder-hit') {
         log(`Split cold call [${d.modId}] slot=${d.slot} on ${d.thread}`);
+      } else if (type === 'fault') {
+        log(`worker fault: ${d.stack}`);
       } else if (type === 'error') {
         log(`Split error [${d.modId}]: ${d.error}`);
       }
     },
-  } : undefined;
+  } : { primaryUrl, primaryModule: prePrimaryP };
 
   // The game's own Options menu owns resolution: an explicit ?res= / ?preset= forces it, otherwise the
   // first launch seeds 1080p and later launches keep whatever the player chose in Options (videoconfig.cfg).
   const VIDEOCFG = 'Users/Player/AppData/Local/2K Games/Mafia II/Saves/videoconfig.cfg';
   const forceRes = qs.has('res') || qs.has('preset');
-  const envReadyP = (async () => {
-    const req = await requirementsP;
-    if (!req.ok) throw req.e;
-    const adapter = req.adapter;
+  const presetReadyP = (async () => {
     if (!['preset', 'res', 'aa', 'af'].some(k => qs.has(k))) {
       const [pick, why] = await autoPreset(adapter).catch(e => ['quality', 'measure failed: ' + e.message]);
       presetName = pick; preset = PRESETS[pick]; resDims = parseResParam(knob('res'));
       log(`auto preset ${pick} (${why})`);
+      // The load test cannot see an integrated AMD chip (the browser names only "amd rdna-3"): play can. Under 36 fps after
+      // the first minute, the next start is the light preset. The game's Options still win.
+      if (pick === 'quality' && !agentMode) {
+        const t = setInterval(() => {
+          const ms = window.rnRum?.p50() || 0;
+          if (!ms) return;
+          clearInterval(t);
+          if (ms > 28) { try { localStorage.setItem('rn-auto-preset', 'perf'); } catch {} log(`auto preset: ${ms} ms a frame in play, light preset from the next start`); }
+        }, 20000);
+      }
       // Chrome on Windows takes the GPU Windows assigns it, whatever powerPreference asks: on a laptop with two, the slow one.
       // Defer the toast until First Present so it does not vanish behind the loading screen.
       try {
@@ -1045,8 +1179,32 @@ async function boot() {
         }
       } catch {}
     }
+    // On perf, weak-fill-rate iGPUs (Intel gen-7..9, Mali Bifrost/Midgard, software/compat) or machines that previously
+    // missed 30 fps at 720p start at native 960x540 (-43.75% pixels); ?res= and the game's Options menu still win.
+    if (presetName === 'perf' && !qs.has('res')) {
+      // 'WxH until': one slow evening (hot laptop, a scan running) must not mean 540p for good, so 720p is measured again after a week.
+      const savedLow = (() => { try { const [v, until] = (localStorage.getItem('rn-auto-perf-res') || '').split(' '); return until > Date.now() ? v : null; } catch { return null; } })();
+      const weak = isWeakPerfGpu(adapter);
+      if (weak || savedLow === '960x540') {
+        resDims = [960, 540];
+        log(`auto perf res 960x540 (${weak ? 'weak iGPU' : 'measured earlier'})`);
+      } else if (!agentMode) {
+        const t = setInterval(() => {
+          const ms = window.rnRum?.p50() || 0;
+          if (!ms) return;
+          clearInterval(t);
+          if (ms > 38) { try { localStorage.setItem('rn-auto-perf-res', `960x540 ${Date.now() + 7 * 864e5}`); } catch {} log(`auto perf res: ${ms} ms a frame at 720p, 960x540 from the next start`); }
+        }, 20000);
+      }
+    }
     // Disable Draw-Table / RenderBundle on perf & non-Apple iGPUs (-78 MB GPU process, -8.5% GPU util); keep lockstep with gpuOpts.bundle.
     if (!forceBundle && (presetName === 'perf' || isIntegratedNonAppleGpu(adapter))) noBundle = true;
+    if (compatGpu || webglGpu || (adapter && (adapter.limits?.maxStorageBuffersInVertexStage ?? 8) < 2)) noBundle = true;
+  })();
+  presetReadyP.finally(presetKnown);
+  Promise.all([prePrimaryP, imagesP]).then(engineHere);        // both settle, failed or not
+  const envReadyP = (async () => {
+    await presetReadyP;
     const snapR = await snapP;
     if (!snapR.ok) throw snapR.e;
     const snap = snapR.v;
@@ -1070,8 +1228,9 @@ async function boot() {
   })();
   envReadyP.catch(() => {});
   const modArg = {
-    print: log, printErr: log, noInitialRun: true,
+    print: t => { if (/^quality: MainMenu .*light video default/.test(t)) try { localStorage.setItem('rn-light-options', '1'); } catch {} log(t); }, printErr: log, noInitialRun: true,
     rnSplit,
+    locateFile: name => outUrl(primaryDir + name),
     onAbort: why => stop('WASM abort ' + why),
     onExit: code => code === 0 ? closed() : stop('Guest exit ' + code),
     rnSaveFailed: reason => log('Save failed ' + reason),
@@ -1094,6 +1253,7 @@ async function boot() {
         }
         const chParam = qs.get('chapter');
         if (chParam && !('RN_CHAPTER' in m.ENV)) m.ENV.RN_CHAPTER = chParam;
+        if ((qs.get('card') === '0') && !('RN_CARD' in m.ENV)) m.ENV.RN_CARD = '0';   // the title card over the load (host/lua_host.inc)
         // ?ffwd=1 (or ?ffwd=<until_s>[,<rate>]): fast-forward logos/menus/loading via host/ffwd.inc unless restoring a snapshot.
         const ffwdParam = qs.get('ffwd');
         if (ffwdParam && ffwdParam !== '0' && ffwdParam !== 'false' && !env.snap.env?.RN_SNAP_LOAD) {
@@ -1115,9 +1275,12 @@ async function boot() {
         for (const [k, v] of Object.entries(ENV_DEFAULTS)) if (!(k in m.ENV)) m.ENV[k] = v;
         if (env.newProfile && !('RN_APEX_DEFAULT' in m.ENV)) m.ENV.RN_APEX_DEFAULT = '2';
         if (compatGpu) { m.ENV.RN_SRGB_UM = '1'; m.ENV.RN_NOBUNDLE = '1'; }   // gpu.js runs no draw table there: 256-aligned uniforms
+        if (webglGpu) { m.ENV.RN_NOBUNDLE = '1'; m.ENV.RN_PHYSX_GPU = '0'; }
         // Light preset, new profile: the game's Options start at AF 4, ambient occlusion off, medium shadows and geometry
         // (the fresh defaults are the maximum, AF 16 / AO on / Shadow 2 / Geom 2, on every GPU we emulate).
-        if (env.newProfile && presetName === 'perf' && !('RN_VIDEO_DEFAULT' in m.ENV)) m.ENV.RN_VIDEO_DEFAULT = '4,0,1,1';
+        // The main menu applies them. A phone that went to free ride before that menu kept the maximum in its profile, so a phone gets them once.
+        const lightOnce = () => { try { return phoneClass() && !localStorage.getItem('rn-light-options'); } catch { return false; } };
+        if ((env.newProfile || lightOnce()) && presetName === 'perf' && !('RN_VIDEO_DEFAULT' in m.ENV)) m.ENV.RN_VIDEO_DEFAULT = '4,0,1,1';
         Object.assign(m.ENV, env.snap.env);
         // Snap hooks and the save store become live before main runs (Quick Resume read hooks, rnSave routing).
         if (env.snap.hooks) Object.assign(m, env.snap.hooks);
@@ -1133,35 +1296,30 @@ async function boot() {
   // A server without a game folder: the player picks their own copy (web/byo.js) and nothing of the game is served.
   const readyR = await readyP;
   if (!readyR.ok) throw readyR.e;
-  // Invoke the factory as soon as the script is here: wasm fetch/compile/instantiate and the 32 pthread workers start
-  // now, while envReadyP finishes requirements/auto-preset/snap/saves. preRun holds the runtime until env is applied.
+  // Emscripten reads rnPool at factory entry. Split compilation is already running.
+  // Only wait for the preset, never for snapshots or saves. Extra workers start on demand.
+  if (!qs.has('pool')) await presetReadyP;
+  modArg.rnPool = qs.has('pool') ? Number(qs.get('pool')) || undefined : presetName === 'perf' ? 8 : undefined;
   statusLine.textContent = splitManifest && splitFlag !== '0' ? 'Compiling primary WebAssembly' : 'Compiling WebAssembly';
-  // Every pthread worker loads mafia2.js by URL, and the runtime starts only when all 32 have. Chrome's HTTP cache
-  // lock serializes requests for one URL, and Cache-Control: no-cache makes each a revalidation: on mafia2.cc the
-  // workers loaded one per ~120 ms (the last at 5.4 s). A per-worker query gives 32 cache keys fetched together:
-  // all loaded by 2.0 s, WASM ready 5.4-5.9 -> 2.0 s, First Present 7.8-10.5 -> 4.6 s (cold, mini, 2026-12-17).
-  if (!window.rnWorkerUniq) {
-    const W = window.Worker; let n = 0;
-    window.Worker = function (url, opts) {
-      if (opts && opts.name === 'em-pthread') { const u = new URL(url, location.href); u.searchParams.set('w', n++); url = u.href; }
-      return new W(url, opts);
-    };
-    window.Worker.prototype = W.prototype; window.rnWorkerUniq = true;
-  }
   const Mafia2P =Mafia2(modArg).then(M => ({ ok: true, M }), e => ({ ok: false, e }));
   const env = await envReadyP;
 
   const useGpuWorker = qs.get('gpuworker') !== '0'; // OffscreenCanvas GPU worker is the default; ?gpuworker=0 renders on the main thread
-  const gpuOpts = {};
+  const perf = presetName === 'perf';
+  const gpuOpts = { perf, toyotaShadows: perf && qs.get('pcf4') !== '0' };
+  const hwCores = navigator.hardwareConcurrency || 0;
+  // Deferred pipeline compiles take at most half the machine on perf, so a district change never floods DXC and an 8-core laptop
+  // does not wait for its objects as a 2-core one must.
+  if (perf) gpuOpts.pipeCompileMax = Math.max(1, hwCores >> 1);
+  else if (hwCores > 0 && hwCores <= 4) gpuOpts.pipeCompileMax = 4;
   if (qs.get('gpupresent') === 'immediate') gpuOpts.present = 'immediate';
   else if (qs.get('gpupresent') === 'raf') gpuOpts.present = 'raf';
   else if (qs.get('gpupresent') === 'paced') gpuOpts.present = 'paced';
   else if (qs.get('gpupresent') === 'pacedfree') { gpuOpts.present = 'paced'; gpuOpts.pll = false; }
   else if (qs.get('gpupresent') === 'paced120') { gpuOpts.present = 'paced'; gpuOpts.hz = 120; }
-  // perf (30 fps, step = 2 vsyncs): no JIT phase, so every release lands on a rAF vsync tick instead of a setTimeout that
-  // battery saver / Windows timer coalescing can delay by a whole slot. ?gpupace=jit or ?jit=1 still asks for JIT.
-  const jitOff = presetName === 'perf' && !qs.has('gpupace') && qs.get('jit') !== '1';
-  if ((gpuPace === 'jit' && !jitOff) || qs.get('jit') === '1') {
+  // Computers on both presets: the queue also counts out a cap (every 2nd refresh at 30 of 60). Phones stay on 'paced': the queue was never run on one.
+  else if (gpuPace == null && qs.get('jit') !== '0' && !phoneClass()) gpuOpts.present = 'raf';
+  if (gpuPace === 'jit') {
     gpuOpts.present = 'paced';
     gpuOpts.jit = true;
     const m = qs.get('jitmargin');
@@ -1170,9 +1328,19 @@ async function boot() {
   if (qs.get('gpuwait')) gpuOpts.waitMode = qs.get('gpuwait');
   // The worker asks for a compatibility-mode adapter first whenever this page got one (no core adapter here, or ?gpucompat=1).
   if (compatGpu) gpuOpts.compat = true;
+  if (webglGpu) {
+    gpuOpts.backend = 'webgl2';
+    gpuOpts.gpuUrl = 'gpu_gl.js';
+    if (qs.get('allowsw') === '1') gpuOpts.allowSoftware = true;
+    if (qs.get('glqueries') === '0') gpuOpts.glQueries = false;
+  }
   // ?aa=fxaa|0: FXAA 3.11 or no present-time edge AA (default SMAA 1x); ?af=0|2|4|8|16: anisotropy forced on trilinear samplers (default 16).
   if (knob('aa') != null) gpuOpts.aa = knob('aa');
   if (+knob('fps') > 0) gpuOpts.fps = +knob('fps');
+  // A computer on the light preset earns 60 fps by measured frame time (web/gpu.js paceGovern); a phone keeps 30 for its heat.
+  gpuOpts.adaptFps = perf && !qs.has('fps') && !phoneClass();
+  // Explicit queue depths are lab controls. Only the default single-Present wait can borrow another slot.
+  gpuOpts.queueTrial = gpuOpts.adaptFps && !/(?:^|,)RN_GPU_QUEUED=/.test(qs.get('env') || '');
   if (knob('af') != null) gpuOpts.af = knob('af');
   log(`preset ${presetName}: ${resDims ? resDims.join('x') : '1920x1080'}, aa ${gpuOpts.aa ?? 'smaa'}, af ${gpuOpts.af ?? 16}, fps ${gpuOpts.fps ?? 'display'}`);
   window.rnRum?.info({ preset: presetName, res: (resDims || [1920, 1080]).join('x'), aa: gpuOpts.aa ?? 'smaa', cap: gpuOpts.fps || 0, bundle: !noBundle });
@@ -1183,6 +1351,9 @@ async function boot() {
   if (qs.get('pipecache') === '0') gpuOpts.pipeCache = false;
   else if (qs.get('pipecache') === 'clear') gpuOpts.pipeCache = 'clear';
   if (noBundle) gpuOpts.bundle = false;
+  if (qs.get('mid') === '0') gpuOpts.mid = false;              // A/B: one picture per step of the game under the 30 cap, as until 2026-12-29
+  if (qs.get('boothold') === '0') gpuOpts.bootHold = false;    // A/B: pre-warm everything before the first picture, as until 2026-12-24
+  if (qs.get('lazytex') === '0') gpuOpts.lazyTex = false;
   if (qs.get('modbudget')) gpuOpts.modBudget = +qs.get('modbudget');
   // ?pipebudget=<ms>: the most a frame waits for pipelines it needs that are still compiling (default 6); draws whose
   // pipeline is not ready by then appear in a later frame. ?pipebudget=inf restores waiting for every compile.
@@ -1198,6 +1369,8 @@ async function boot() {
   if (seedUrl) {
     gpuOpts.pipeSeed = await pipeSeedP;
     if (gpuOpts.pipeSeed) {
+      gpuOpts.sceneSeed = new URL(seedUrl.replace(/\.json(\?.*)?$/, ''), location.href).href;      // each chapter's own seed: <this>.<scene>.json
+      try { gpuOpts.sceneGuess = localStorage.getItem('rn-scene') || 'm01'; } catch { gpuOpts.sceneGuess = 'm01'; }
       const sm = qs.get('seedmode');
       const nPipes = (gpuOpts.pipeSeed.p || gpuOpts.pipeSeed).length;
       // Opus Block 5 proved Mafia II uploads its full ~7,400-shader library at boot, so 'arrive' only pushes compiles
@@ -1224,8 +1397,50 @@ async function boot() {
   if (!byoR.ok) throw byoR.e;
   const byo = byoR.v;
   // GPU worker, PhysX GPU worker and the I/O worker all start here, in parallel with images and with each other.
+  gpuOpts.thermalCap = !perf && !qs.has('fps') && gpuOpts.fps !== 30 &&
+    (!gpuOpts.present || gpuOpts.present === 'paced') && !gpuOpts.hz &&
+    typeof PressureObserver === 'function';
+  const fpsBase = +gpuOpts.fps || 0;                // what the hot computer's cap goes back to (0: no cap)
+  let firstAt;
   const onFirst = () => {
+    const first = firstAt === undefined;
+    if (first) firstAt = performance.now();
     presented = true;
+    if (first && typeof PressureObserver === 'function') {
+      try {
+        // A hot computer paces at 30 fps until it has cooled, not until the tab closes: one hot minute used to hold the whole session at 30
+        // (2026-12-27, the same room at 60.3 and then 29.9 fps). Cool for `rest` ms lifts it; each new cap doubles the rest, up to 5 minutes.
+        // The browser reports changes only, so a timer counts the time.
+        // Pressure alone caps nobody: only when the last 240 frames also miss 60 (over 5 % past 25 ms). A busy computer that holds 60 keeps it.
+        const missing = () => {
+          const P = globalThis.RN_PACE; if (!P?.iv || P.n < 240) return false;
+          let late = 0; for (let i = 1; i <= 240; i++) if (P.iv[(P.n - i) & (P.iv.length - 1)] > 25) late++;
+          return late > 12;
+        };
+        let hot = 0, capped = false, rest = 15000, lift = 0;
+        const cap = async on => {
+          const g = await gpuP;
+          if (capped === on || !g.ok) return;
+          capped = on;
+          if (await g.v.setFpsCap?.(on ? 30 : fpsBase)) log(on ? 'CPU pressure: frame pacing capped at 30 fps' : 'CPU pressure: gone, the 30 fps cap is lifted');
+        };
+        const observer = new PressureObserver(async records => {
+          try {
+            for (const record of records) {
+              const isHot = record.state === 'serious' || record.state === 'critical';
+              const result = await gpuP;
+              if (result.ok) result.v.setCpuPressure?.(isHot);
+              if (!gpuOpts.thermalCap || record.time < firstAt + 30000) continue;
+              hot = isHot ? hot + 1 : 0;
+              if (isHot) { clearTimeout(lift); lift = 0; }
+              if (hot >= 2 && (capped || missing())) await cap(true);
+              else if (!isHot && capped) lift ||= setTimeout(() => { lift = 0; rest = Math.min(rest * 2, 300000); cap(false); }, rest);
+            }
+          } catch {}
+        }, { sampleInterval: 2000 });
+        observer.observe('cpu').catch(() => observer.disconnect());
+      } catch {}
+    }
     window.rnRum?.mark('first');
     document.documentElement.classList.remove('booting');
     if (pendingGpuTip) {
@@ -1252,15 +1467,15 @@ async function boot() {
   };
   gpuOpts.onSettle = onGpuSettle;
   const gpuP = gpuStart(M, canvas, log, onFirst, gpuOpts).then(v => ({ ok: true, v }), e => ({ ok: false, e }));
-  const physxOn = M.ENV?.RN_PHYSX_GPU === '1' && typeof startPhysxGpuWorker === 'function';
+  const physxOn = !webglGpu && M.ENV?.RN_PHYSX_GPU === '1' && typeof startPhysxGpuWorker === 'function';
   const physxDumpStep = Number(M.ENV?.RN_PHYSX_GPU_DUMP_STEP || 0) || 0;
-  // The host drops PhysX GPU work that arrives before the kernels exist, so boot waits for the worker; starting it now
-  // overlaps its kernel compilation with images, I/O and GPU init.
+  // Its kernel compilation overlaps images, I/O, GPU init and the game's own start.
   const physxP = physxOn ? startPhysxGpuWorker(M, log, {
     dump: M.ENV?.RN_PHYSX_GPU_DUMP === '1' || physxDumpStep > 0,
     dumpStep: physxDumpStep,
     prof: M.ENV?.RN_PHYSX_GPU_PROF === '1',
-  }).then(() => ({ ok: true }), e => ({ ok: false, e })) : null;
+  }).then(worker => ({ ok: !!worker, e: worker ? null : "unavailable" }), e => ({ ok: false, e })) : null;
+  await packsP;                                // the worker takes the packs' names before the memory
   const ioP = startIo(M, packWorker, byo?.io).then(w => ({ ok: true, w }), e => ({ ok: false, e }));
   const imgR = await imagesP;
   if (!imgR.ok) throw imgR.e;
@@ -1274,10 +1489,17 @@ async function boot() {
   if (!ioR.ok) throw ioR.e;
   ioR.w.onerror = e => stop('web/io.js: ' + e.message);
   if (presetName === 'perf') ioR.w.postMessage({ warmIdleMs: 5000 });
+  ioR.w.addEventListener('message', async ({ data }) => {
+    if (!data?.scene) return;
+    try { localStorage.setItem('rn-scene', data.scene); } catch {}
+    const g = await gpuP;
+    if (g.ok) g.v.setScene?.(data.scene);
+  });
   log(`WASM ready ${performance.now().toFixed(0)} ms • shared heap ${M.HEAPU8.byteLength / 1048576} MiB`);
   startTelem(M);
   const gpuR = await gpuP;
   if (!gpuR.ok) throw gpuR.e;
+  window.rnRum?.mark('gpu');
   window.rnGpu = gpuR.v;
   const activeCanvas = document.querySelector('#screen') || canvas;
   inputCtl = startInput(M, activeCanvas, log, {
@@ -1325,12 +1547,12 @@ async function boot() {
     };
     setTimeout(() => document.addEventListener('pointerdown', onDocDown), 0);
   });
-  if (physxP) {
-    const pr = await physxP;
-    if (!pr.ok) throw pr.e;
-  }
+  // The game starts while the kernels compile: only commands that need the kernels wait for them (host/mafia.c physx_ring_wait_ready).
+  // Waiting here cost players 8 s (NVIDIA) and 18 s (AMD) on Windows, median, before the game ran its first instruction.
+  // A failure leaves the game running without GPU fluids, as before; the field report says so (boot.physxfail).
+  physxP?.then(pr => { window.rnRum?.mark(pr.ok ? 'physx' : 'physxfail'); if (!pr.ok) log('PhysX GPU off: ' + (pr.e?.message || pr.e)); });
   if (qs.get('feel') === '1' && typeof Worker !== 'undefined') {
-    const fw = new Worker('feel_probe_worker.js');
+    const fw = new Worker('feel_probe_worker.js', { helper: true });
     let fId = 1;
     const fWait = new Map();
     const fwReady = new Promise(ok => {
@@ -1384,7 +1606,7 @@ async function boot() {
     };
   }
   // AudioWorklet connects asynchronously to the shared ring without delaying First Present.
-  startAudio(M, log).then(ctl => { audioCtl = ctl; }).catch(e => log('audio off: ' + (e?.message || e)));
+  startAudio(M, log, { perfAudio: perf }).then(ctl => { audioCtl = ctl; }).catch(e => log('audio off: ' + (e?.message || e)));
   statusLine.textContent = 'Starting';
   log('Calling main ' + performance.now().toFixed(0) + ' ms');
   window.rnRum?.mark('main');

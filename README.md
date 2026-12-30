@@ -71,10 +71,10 @@ Counts come from `census/fn/gog/*_functions.tsv` plus the runtime `*_late.tsv` t
 
 You need your own copy of **Mafia II (PC, GOG release)**. No game binaries or data are in this repository, and the build does not download any. `pc/mafia2.exe` should have md5 `fa3fbcb858cc674cc6142622ed6ba234`.
 
-What you need: macOS on Apple silicon (the tested path; nothing in the build is Mac-only on purpose, but nothing else has been tried), Python 3, Node 22 or later, Rust, [Emscripten](https://emscripten.org), `zstd` and `7z`. `tools/setup.sh` lists what is missing.
+What you need: macOS on Apple silicon (the tested path; nothing in the build is Mac-only on purpose, but nothing else has been tried), Python 3, Node 22 or later, Rust, [Emscripten](https://emscripten.org), `zstd`, `wabt` and `7z`. `tools/setup.sh` lists what is missing.
 
 ```sh
-brew install emscripten rust node zstd sevenzip ffmpeg
+brew install emscripten rust node zstd sevenzip wabt ffmpeg
 python3 -m pip install pefile capstone numpy
 
 git clone https://github.com/Caliko06/Mafia2-recompwasm.git && cd Mafia2-recompwasm
@@ -128,7 +128,7 @@ Paths outside the repository (the game folder, where builds go) come from the en
 | `tools/ship.sh`, `tools/serve_demo.py`, `tools/fast_test.mjs` | build, serve, and a headless run to a chosen log line |
 | `tools/setup.sh`, `tools/m2env.py` | first-time setup and the one place paths come from |
 | `tools/sota/` | invariant checks of the source |
-| `tools/public/` | how this repository is produced: manifest, snapshot script, fail-closed check for personal data |
+| `tools/public/` | fail-closed check for personal data and secrets |
 
 ## License and credits
 

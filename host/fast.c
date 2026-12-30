@@ -18,6 +18,7 @@
 #endif
 #include "rt.h"
 #include "host.h"
+#include "kernel_hook.h"
 
 // Opt-out gate: enabled by default; set RN_NO_FAST=1 to bypass all fast-paths and run lifted x86 bodies.
 static _Atomic int fast_enabled_state = -1;
@@ -32,6 +33,7 @@ static inline int rn_fast_on(void) {
     return __builtin_expect(s >= 0, 1) ? s : rn_fast_init();
 }
 
+int rn_fast_enabled(void) { return rn_fast_on(); }
 static inline void fast_ret(Ctx *c, uint32_t sp) {
     c->ret = pl_ld(c->mem + sp, 4);
     c->r[ESP] = sp + 4;
@@ -539,7 +541,7 @@ int rn_fast_ftol2(Ctx *c) {
 // (partial input, raw/gzip/dictionary streams, a window in use, any invalid code, bad checksum, output over
 // INF_CAP) returns 0 with guest memory untouched, and the lifted body runs as before.
 // Output is decoded into a host buffer and copied out only after the Adler-32 matches.
-// Verified against the original x86 in Unicorn (tools/recomp/test_fast_inflate.py). RN_NO_FAST_INFLATE=1 opts out.
+// Verified against the original x86 in Unicorn (tools/recomp/test_fast_inflate.py).
 
 #define INF_CAP 0x10000u          // every UEzl stream in the GOG .sds files declares 16 KiB blocks
 #define INF_LIT_BITS 10
@@ -851,19 +853,8 @@ static int inf_zlib(const uint8_t *src, uint32_t slen, uint32_t wbits, uint8_t *
     return (int)o;
 }
 
-static _Atomic int inf_enabled_state = -1;
-static inline int inf_on(void) {
-    int s = atomic_load_explicit(&inf_enabled_state, memory_order_relaxed);
-    if (__builtin_expect(s < 0, 0)) {
-        const char *e = getenv("RN_NO_FAST_INFLATE");
-        s = !(e && *e && strcmp(e, "0") != 0);
-        atomic_store_explicit(&inf_enabled_state, s, memory_order_relaxed);
-    }
-    return s;
-}
-
 int rn_fast_inflate(Ctx *c) {
-    if (__builtin_expect(!rn_fast_on() || !inf_on() || c->df, 0)) return 0;
+    if (__builtin_expect(!rn_fast_on() || c->df, 0)) return 0;
     uint32_t sp = c->r[ESP];
     if (__builtin_expect(!fast_ok(c, sp, 12) || fast_ref_gap(sp, 12), 0)) return 0;
     uint32_t strm = pl_ld(c->mem + sp + 4, 4);
@@ -1041,4 +1032,420 @@ int rn_fast_mp3_synth(Ctx *c) {
     return 1;
 }
 
+// ---- Whole MP3 Layer III decoder (mafia2.exe 0x007947da, __thiscall ret 0x8) --------------------------------
+// host/mp3_fast.c decodes the side info, Huffman/dequant, stereo, IMDCT and polyphase synthesis in one native
+// C + SIMD128 body (~2.3x faster than the lifted 15-function chain with rn_fast_mp3_synth above). It keeps the
+// exact FMOD_CODEC_MPEG_STATE layout, so any guard (or return != 0) falls back to lifted 0x7947da unchanged.
+extern int rn_fast_decodeLayer3(uint8_t *m, uint32_t this_va, uint32_t pcm_va, uint32_t outlen_va);
+int rn_fast_mp3_decode(Ctx *c) {
+    if (__builtin_expect(!rn_fast_on() || (c->fcw & 0x0c00u) != 0, 0)) return 0;
+    uint32_t sp = c->r[ESP], self = c->r[ECX];
+    if (__builtin_expect(!fast_ok(c, sp, 12) || fast_ref_gap(sp, 12) ||
+                         !fast_ok(c, self, 0x104) || fast_ref_gap(self, 0x104), 0)) return 0;
+    uint32_t pcm_va = pl_ld(c->mem + sp + 4, 4);
+    uint32_t outlen_va = pl_ld(c->mem + sp + 8, 4);
+    uint32_t st_va = pl_ld(c->mem + self + 0x100, 4);
+    uint32_t wf_va = pl_ld(c->mem + self + 0x20, 4);
+    if (__builtin_expect(!st_va || !wf_va || !fast_ok(c, outlen_va, 4) || fast_ref_gap(outlen_va, 4) ||
+                         !fast_ok(c, st_va, 0x4900) || fast_ref_gap(st_va, 0x4900) ||
+                         !fast_ok(c, wf_va, 0x108) || fast_ref_gap(wf_va, 0x108), 0)) return 0;
+    int stereo = (int)pl_ld(c->mem + st_va + 0x4850, 4);
+    int sfreq = (int)pl_ld(c->mem + st_va + 0x4874, 4);
+    if (__builtin_expect(stereo < 1 || stereo > 2 || sfreq >= 3, 0)) return 0;
+    uint32_t pcm_span = (uint32_t)(2 * stereo * 0x480);
+    uint32_t sbuff_va = pl_ld(c->mem + st_va + 0x2440, 4);
+    uint32_t wp_va = pl_ld(c->mem + st_va + 0x48b8, 4);
+    if (__builtin_expect(!sbuff_va || !wp_va || !fast_ok(c, pcm_va, pcm_span) || fast_ref_gap(pcm_va, pcm_span) ||
+                         !fast_ok(c, sbuff_va, 2u * 0x900u) || fast_ref_gap(sbuff_va, 2u * 0x900u) ||
+                         !fast_ok(c, wp_va, 0x800u) || fast_ref_gap(wp_va, 0x800u), 0)) return 0;
+    // Fixed mafia2.exe tables: Huffman descriptor array + trees, polyphase window base and IMDCT windows.
+    if (__builtin_expect(!fast_ok(c, 0x01aa31b8u, 34u * 8u) || !fast_ok(c, 0x01c25e98u, 4) ||
+                         !fast_ok(c, 0x01c51210u, 0x1000u) || !fast_ok(c, 0x01c59848u, 0x1000u), 0)) return 0;
+    for (int t = 0; t < 34; t++) {
+        if (t == 0 || t == 4 || t == 14) continue;
+        uint32_t tv = pl_ld(c->mem + 0x01aa31b8u + (uint32_t)t * 8u + 4u, 4);
+        if (__builtin_expect(!tv || !fast_ok(c, tv, 2) || fast_ref_gap(tv, 2), 0)) return 0;
+    }
+    uint32_t decwin_va = pl_ld(c->mem + 0x01c25e98u, 4);
+    if (__builtin_expect(!decwin_va || !fast_ok(c, decwin_va, 0x900u) || fast_ref_gap(decwin_va, 0x900u), 0)) return 0;
+    uint32_t outlen_orig = pl_ld(c->mem + outlen_va, 4);
+    if (__builtin_expect(rn_fast_decodeLayer3(c->mem, self, pcm_va, outlen_va) != 0, 0)) {
+        memcpy(c->mem + outlen_va, &outlen_orig, 4);
+        return 0;
+    }
+    c->r[EAX] = 0;
+    c->ret = pl_ld(c->mem + sp, 4);
+    c->r[ESP] = sp + 12;                // __thiscall ret 0x8 (this in ECX, pcm + outlen on the stack)
+    return 1;
+}
+
+// Time-sliced DynamicCubeEnvMap (mafia2.exe!0x1762d50, __thiscall ret 0xc):
+// Only 2 callers exist in GOG mafia2.exe (REA ev_7d15eacea1a56efd7082435be92ab746adb66269b68725422044353f3228ba42):
+//   - 0x179d4ff: DynamicCubeEnvMap 128x128 (arg3=1), called every frame -> 6 faces = 12 render passes, ~85,728 tris.
+//   - 0x179d520: 32x32 ambient cubemap (arg3=0), already throttled to frame % 30 == 0 || [ctx+0x250] != 0.
+// RN_CUBEMAP_DIV=N (perf sets 1, quality leaves it unset: every face every frame, as shipped):
+//   - arg3 == 0, warmup (first 2 calls after boot/Quick Load), or [ctx+0x250] != 0: full 6 faces.
+//   - otherwise one face (0..5 round-robin) every N frames, through MID_HOOKS at 0x1763208 (loop entry) and 0x176367b (loop end).
+// Passes per frame, same parked picture: off 30.3, N=1 25.2, N=5 24.4. N=1 keeps a reflection at most 0.2 s old at 30 fps; N=5, 1 s.
+static _Atomic int g_cubemap_div = -1;
+static _Atomic uint32_t g_cubemap_warmup = 0;
+static _Atomic uint32_t g_cubemap_tick = 0;
+static _Atomic uint32_t g_cubemap_face = 0;
+static _Atomic uint32_t g_cubemap_stat_skip = 0;
+static _Atomic uint32_t g_cubemap_stat_slice = 0;
+static _Atomic uint32_t g_cubemap_stat_full = 0;
+static __thread int t_cubemap_slice = -1;
+
+static __attribute__((cold, noinline)) int cubemap_div_init(void) {
+    const char *e = getenv("RN_CUBEMAP_DIV");
+    int d = (e && *e) ? atoi(e) : 0;
+    if (d < 0) d = 0;
+    if (d > 60) d = 60;
+    atomic_store_explicit(&g_cubemap_div, d, memory_order_release);
+    return d;
+}
+
+static inline int cubemap_div_get(void) {
+#ifdef RN_REF_MAP
+    return 0;
+#else
+    int d = atomic_load_explicit(&g_cubemap_div, memory_order_relaxed);
+    return __builtin_expect(d >= 0, 1) ? d : cubemap_div_init();
+#endif
+}
+
+void rn_cubemap_reset(void) {
+    atomic_store_explicit(&g_cubemap_warmup, 0u, memory_order_release);
+    atomic_store_explicit(&g_cubemap_tick, 0u, memory_order_release);
+    atomic_store_explicit(&g_cubemap_face, 0u, memory_order_release);
+    t_cubemap_slice = -1;
+}
+
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+EMSCRIPTEN_KEEPALIVE void rn_cubemap_set(int div) { atomic_store(&g_cubemap_div, div); }     // compare in one running game
+EMSCRIPTEN_KEEPALIVE uint32_t rn_cubemap_stats(uint32_t which) {
+    if (which == 0) return (uint32_t)cubemap_div_get();
+    if (which == 1) return atomic_load_explicit(&g_cubemap_stat_skip, memory_order_relaxed);
+    if (which == 2) return atomic_load_explicit(&g_cubemap_stat_slice, memory_order_relaxed);
+    if (which == 3) return atomic_load_explicit(&g_cubemap_stat_full, memory_order_relaxed);
+    return 0;
+}
+#endif
+
+// 0x01762d50: C_Renderer::RenderDynamicCubeEnvMap(ctx, tex, is_128) __thiscall ret 0xc
+int rn_fast_cubemap_render(Ctx *c) {
+    int div = cubemap_div_get();
+    if (__builtin_expect(div < 1, 1)) {
+        t_cubemap_slice = -1;
+        return 0;
+    }
+    uint32_t sp = c->r[ESP];
+    if (__builtin_expect(!fast_ok(c, sp, 16u), 0)) {
+        t_cubemap_slice = -1;
+        return 0;
+    }
+    uint32_t ctx = pl_ld(c->mem + sp + 4u, 4);
+    uint32_t is_128 = pl_ld(c->mem + sp + 12u, 4) & 0xffu;
+    if (!is_128) {
+        t_cubemap_slice = -1;
+        return 0;
+    }
+    int force = fast_ok(c, ctx + 0x250u, 1u) && (c->mem[ctx + 0x250u] != 0);
+    uint32_t warm = atomic_load_explicit(&g_cubemap_warmup, memory_order_relaxed);
+    if (force || warm < 2u) {
+        if (warm < 2u) atomic_fetch_add_explicit(&g_cubemap_warmup, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_cubemap_stat_full, 1u, memory_order_relaxed);
+        t_cubemap_slice = -1;
+        return 0;
+    }
+    uint32_t tick = atomic_fetch_add_explicit(&g_cubemap_tick, 1u, memory_order_relaxed);
+    if ((tick % (uint32_t)div) != 0u) {
+        atomic_fetch_add_explicit(&g_cubemap_stat_skip, 1u, memory_order_relaxed);
+        t_cubemap_slice = -1;
+        c->r[EAX] = 1u;
+        c->ret = pl_ld(c->mem + sp, 4);
+        c->r[ESP] = sp + 16u;          // __thiscall ret 0xc
+        return 1;
+    }
+    uint32_t face = atomic_fetch_add_explicit(&g_cubemap_face, 1u, memory_order_relaxed) % 6u;
+    atomic_fetch_add_explicit(&g_cubemap_stat_slice, 1u, memory_order_relaxed);
+    t_cubemap_slice = (int)face;
+    return 0;
+}
+
+// MID_HOOK at 0x01763208 (jmp 0x1763219): advance face loop variables to t_cubemap_slice (0..5).
+void rn_cubemap_loop_enter(Ctx *c) {
+    int f = t_cubemap_slice;
+    if (__builtin_expect(f < 0 || f >= 6, 1)) return;
+    uint32_t sp = c->r[ESP];
+    if (__builtin_expect(!fast_ok(c, sp + 0x20u, 0x14u), 0)) return;
+    uint32_t uf = (uint32_t)f;
+    uint32_t vp = pl_ld(c->mem + sp + 0x20u, 4) + uf * 0x40u;
+    uint32_t cl = pl_ld(c->mem + sp + 0x24u, 4) + uf * 0x20cu;
+    uint32_t mo = uf * 0x30u;
+    pl_st(c->mem + sp + 0x20u, vp, 4);
+    pl_st(c->mem + sp + 0x24u, cl, 4);
+    pl_st(c->mem + sp + 0x28u, mo, 4);
+    pl_st(c->mem + sp + 0x30u, uf, 4);
+}
+
+// MID_HOOK at 0x0176367b (cmp eax, 0x120; jb 0x1763210): terminate loop after rendering 1 face.
+void rn_cubemap_loop_exit(Ctx *c) {
+    if (__builtin_expect(t_cubemap_slice < 0, 1)) return;
+    c->r[EAX] = 0x120u;
+    t_cubemap_slice = -1;
+}
+
 #include "alloc_mag.inc"
+
+// ---- PhysXCore.dll force fields (wind on cloth vertices and fluid particles) --------------------------------------
+// 0x100cd040 walks every item of every body a field touches and calls, per item, the include/exclude shape test
+// 0x100cb060 and the field function 0x100cb4f0 (cylindrical coordinates), which calls the linear kernel 0x100ce8b0.
+// Lifted, one item is ~15 guest calls plus a TlsGetValue host call for the noise seed. These two answer the common
+// case (capsule shapes 0x100cf190; linear kernel with cylindrical coordinates) in one body each and return 0, before
+// any write, for everything else. Same order of f64 operations and the same f32 stores as the x87 code, with the
+// lifted x87 helpers (fx2/fnan2/fx1/FSUB/FMUL/FDIV) so NaN payloads propagate as the x87 does:
+// tools/recomp/test_force_field.py compares both with the lifted originals bit for bit.
+#define FF_INL static inline __attribute__((always_inline))
+FF_INL double ff_ld(Ctx *c, const uint8_t *m, uint32_t a) {
+    uint32_t b; memcpy(&b, m + a, 4);
+    if (__builtin_expect((b & 0x7f800000u) == 0x7f800000u, 0)) return fx_f32(c, b);    // Inf/NaN path quiets sNaN
+    float f; memcpy(&f, &b, 4); return (double)f;
+}
+FF_INL uint32_t ff_u(const uint8_t *p, uint32_t o) { uint32_t v; memcpy(&v, p + o, 4); return v; }
+// x87 arithmetic with default 53-bit round-to-nearest FCW (the kernel entry guard): plain double when the result is
+// not NaN; on a NaN, fx2/fnan2 give the x87 result and flags (invalid gives the real indefinite, NaN operands propagate).
+FF_INL double ff_mul(Ctx *c, double a, double b) { double r = a * b; return __builtin_expect(r == r, 1) ? r : fx2(c, a, b, r); }
+FF_INL double ff_add(Ctx *c, double a, double b) { double r = a + b; return __builtin_expect(r == r, 1) ? r : fx2(c, a, b, r); }
+FF_INL double ff_sub(Ctx *c, double a, double b) { double r = a - b; return __builtin_expect(r == r, 1) ? r : fx2(c, a, b, r); }
+FF_INL double ff_div(Ctx *c, double a, double b) {
+    double r = a / b;
+#ifdef RN_REF_QEMU5
+    if (b == 0) c->fsw |= 0x04u;    // FZE, as fdiv_
+#else
+    if (b == 0 && a == a && a != 0 && !isinf(a)) c->fsw |= 0x04u;
+#endif
+    return __builtin_expect(r == r, 1) ? r : fx2(c, a, b, r);
+}
+FF_INL double ff_sqrt(Ctx *c, double a) { return fx1(c, a, sqrt(a)); }
+FF_INL void ff_sf(Ctx *c, uint8_t *p, uint32_t o, double v) { (void)c; float f = (float)v; memcpy(p + o, &f, 4); }
+
+// bits 8-15 of fstsw after fcom(a, b): C0/C2/C3 (unordered 0x45, a<b 0x01, a==b 0x40) + TOP<<3.
+static inline uint32_t ff_ah(Ctx *c, double a, double b) {
+    uint32_t f = (a != a || b != b) ? 0x45u : a < b ? 0x01u : a == b ? 0x40u : 0x00u;
+    return (f | ((c->ftop & 7u) << 3)) & 0xffu;
+}
+
+// 0x100d10a0/0x10002630/0x101200f0 (a shape group at `g`): 1 inside, 0 outside, -1 a shape this code does not
+// know. `eax_out` is the lifted EAX at return (f_100d10a0 leaks base>>16 and fstsw's AH into the return path).
+static inline int ff_group_ex(Ctx *c, const uint8_t *m, uint32_t g, double p0, double p1, double p2,
+                              uint32_t base, uint32_t *eax_out) {
+    double a, b;
+    uint32_t ah;
+    // 0x10002630: six AABB comparisons in order; each fcom overwrites EAX's low 16 bits with fstsw.
+    a = ff_ld(c, m, g + 0x30); b = p0; ah = ff_ah(c, a, b); if (a > b) goto out0;
+    a = ff_ld(c, m, g + 0x3c); b = p0; ah = ff_ah(c, a, b); if (a < b) goto out0;
+    a = ff_ld(c, m, g + 0x34); b = p1; ah = ff_ah(c, a, b); if (a > b) goto out0;
+    a = ff_ld(c, m, g + 0x40); b = p1; ah = ff_ah(c, a, b); if (a < b) goto out0;
+    a = ff_ld(c, m, g + 0x38); b = p2; ah = ff_ah(c, a, b); if (a > b) goto out0;
+    a = ff_ld(c, m, g + 0x44); b = p2; ah = ff_ah(c, a, b); if (a < b) goto out0;
+    {
+        uint32_t v = ff_u(m, g + 0x18), n = (uint32_t)((int32_t)(ff_u(m, g + 0x1c) - v) >> 2);
+        if (!n) goto out0;
+        for (uint32_t i = 0; i < n; i++) {
+            const uint8_t *s = m + ff_u(m, v + 4 * i);
+            if (ff_u(m, ff_u(s, 0) + 0xc) != 0x100cf190u) return -1;
+            // 0x101200f0: squared distance from p to the capsule's segment
+            double a0 = ff_ld(c, s, 0x54), a1 = ff_ld(c, s, 0x58), a2 = ff_ld(c, s, 0x5c), r = ff_ld(c, s, 0x6c);
+            double d0 = ff_sub(c, p0, a0), d1 = ff_sub(c, p1, a1), d2 = ff_sub(c, p2, a2);
+            double e0 = ff_sub(c, ff_ld(c, s, 0x60), a0), e1 = ff_sub(c, ff_ld(c, s, 0x64), a1),
+                   e2 = ff_sub(c, ff_ld(c, s, 0x68), a2);
+            double t = ff_add(c, ff_add(c, ff_mul(c, e0, d0), ff_mul(c, e2, d2)), ff_mul(c, e1, d1));
+            if (!(0.0 >= t)) {
+                double l = ff_add(c, ff_add(c, ff_mul(c, e2, e2), ff_mul(c, e0, e0)), ff_mul(c, e1, e1));
+                float tf = (float)(t);
+                if (!((double)tf >= l)) {
+                    double k = ff_div(c, (double)tf, (double)(float)(l));
+                    e0 = ff_mul(c, e0, k); e1 = ff_mul(c, e1, k); e2 = ff_mul(c, e2, k);
+                }
+                d0 = ff_sub(c, d0, e0); d1 = ff_sub(c, d1, e1); d2 = ff_sub(c, d2, e2);
+            }
+            double dd = ff_add(c, ff_add(c, ff_mul(c, d0, d0), ff_mul(c, d1, d1)), ff_mul(c, d2, d2));
+            if (ff_mul(c, r, r) >= dd) { *eax_out = 1; return 1; }
+        }
+        *eax_out = 0;    // >= 1 shapes, all missed (f_100cf190 returns 0 in full EAX)
+        return 0;
+    }
+out0:
+    *eax_out = (base & 0xffff0000u) | (ah << 8);
+    return 0;
+}
+
+// 0x100cb060: thiscall(const float p[3], int group) ret 8 -> al = the field acts at p
+static int ff_inside(Ctx *c) {
+    if (__builtin_expect(!rn_fast_on() || !rn_fcw_f64(c), 0)) return 0;
+    const uint8_t *m = c->mem, *self = m + c->r[ECX];
+    uint32_t sp = c->r[ESP], p = ff_u(m, sp + 4), k = ff_u(m, sp + 8), al = 0;
+    uint32_t eax = c->r[EAX], fsw0 = c->fsw;
+    double p0 = ff_ld(c, m, p), p1 = ff_ld(c, m, p + 4), p2 = ff_ld(c, m, p + 8);
+    uint32_t v = ff_u(self, 0xa4), e = ff_u(self, 0xa8);
+    int r;
+    for (uint32_t n = (uint32_t)((int32_t)(e - v) >> 2); n; n--) {    // the exclude groups sit at the end
+        uint32_t g = ff_u(m, e -= 4);
+        if (!(m[g + 0x14] & 1)) break;
+        if (!m[g + 0x6c]) continue;
+        r = ff_group_ex(c, m, g, p0, p1, p2, eax, &eax);
+        if (r < 0) { c->fsw = fsw0; return 0; }
+        if (r) { eax &= 0xffffff00u; al = 0; goto out; }
+    }
+    {
+        uint32_t g = ff_u(m, v + 4 * k);
+        if (!m[g + 0x6c]) { eax = v & 0xffffff00u; al = 0; goto out; }
+        r = ff_group_ex(c, m, g, p0, p1, p2, v, &eax);
+        if (r < 0) { c->fsw = fsw0; return 0; }
+        if (!r) { eax &= 0xffffff00u; al = 0; goto out; }
+    }
+    {
+        uint32_t ex = ff_u(m, ff_u(self, 0xb8) + 4 * k), b = ff_u(m, ex),
+                 n = (uint32_t)((int32_t)(ff_u(m, ex + 4) - b) >> 2);
+        eax = b;
+        for (uint32_t i = 0; i < n; i++) {
+            r = ff_group_ex(c, m, ff_u(m, b + 4 * i), p0, p1, p2, b, &eax);
+            if (r < 0) { c->fsw = fsw0; return 0; }
+            if (r) { eax &= 0xffffff00u; al = 0; goto out; }
+            eax = b;
+        }
+        eax = (b & 0xffffff00u) | 1u;
+        al = 1;
+    }
+out:
+    c->r[EAX] = eax;
+    c->ret = ff_u(m, sp);
+    c->r[ESP] = sp + 12;
+    return 1;
+}
+
+static inline int ff_zero(Ctx *c, const uint8_t *m, uint32_t a) {    // 0x100ce090
+    for (int i = 0; i < 9; i++) if (!(ff_ld(c, m, a + 4 * i) == 0.0)) return 0;
+    return 1;
+}
+
+// 0x100cb4f0: thiscall(float force[3], float torque[3], const float pose[12], const float pos[3], const float vel[3],
+// kernel *) ret 0x18
+static int ff_cylinder(Ctx *c) {
+    if (__builtin_expect(!rn_fast_on() || !rn_fcw_f64(c), 0)) return 0;
+    uint8_t *m = c->mem;
+    uint32_t sp = c->r[ESP];
+    uint8_t *f = m + ff_u(m, sp + 4), *t = m + ff_u(m, sp + 8);
+    uint32_t Ma = ff_u(m, sp + 12), Pa = ff_u(m, sp + 16), Va = ff_u(m, sp + 20), Ka = ff_u(m, sp + 24);
+    const uint8_t *M = m + Ma, *P = m + Pa, *V = m + Va, *K = m + Ka;
+    if (ff_u(m, ff_u(K, 0) + 8) != 0x100ce8b0u || ff_u(K, 0xb0) != 2) return 0;
+    uint32_t slot = ff_u(m, ff_u(m, 0x102cb404u) + 0xc4);
+    uint32_t seed = slot < 64 ? ff_u(m, c->fs + 0xe10 + 4 * slot) : 0;    // 0x100db3a0: TlsGetValue, allocated on first use
+    if (!seed) return 0;
+#define A(i) ff_ld(c, M, 4 * (i))
+#define KF(o) ff_ld(c, K, (o))
+    // 0x10002470: pos into the field's frame
+    double d0 = ff_sub(c, ff_ld(c, P, 0), A(9)), d1 = ff_sub(c, ff_ld(c, P, 4), A(10)),
+           d2 = ff_sub(c, ff_ld(c, P, 8), A(11));
+    float l0 = (float)(ff_add(c, ff_mul(c, A(0), d0), ff_add(c, ff_mul(c, A(3), d1), ff_mul(c, A(6), d2)))),
+          l1 = (float)(ff_add(c, ff_add(c, ff_mul(c, A(1), d0), ff_mul(c, A(7), d2)), ff_mul(c, A(4), d1))),
+          l2 = (float)(ff_add(c, ff_add(c, ff_mul(c, A(2), d0), ff_mul(c, A(8), d2)), ff_mul(c, A(5), d1)));
+    double v0 = ff_ld(c, V, 0), v1 = ff_ld(c, V, 4), v2 = ff_ld(c, V, 8);
+    double X = ff_add(c, ff_add(c, ff_mul(c, A(6), v2), ff_mul(c, A(3), v1)), ff_mul(c, A(0), v0)),
+           Y = ff_add(c, ff_add(c, ff_mul(c, A(1), v0), ff_mul(c, A(7), v2)), ff_mul(c, A(4), v1)),
+           Z = ff_add(c, ff_add(c, ff_mul(c, A(2), v0), ff_mul(c, A(8), v2)), ff_mul(c, A(5), v1));
+    // the radial frame at that point, and the velocity in it
+    double l0d = (double)l0, l2d = (double)l2;
+    double r = ff_sqrt(c, ff_add(c, ff_mul(c, l2d, l2d), ff_mul(c, l0d, l0d))), ax = 0, ay = 0, az = 0;
+    if ((double)0x1.a36e2ep-14f < r) {
+        double q = ff_div(c, 1.0, r);
+        ax = ff_mul(c, q, l0d); ay = ff_mul(c, q, 0.0); az = ff_mul(c, q, l2d); l0 = (float)(r);
+    } else l0 = 0;
+    float bx = (float)(ax), by = (float)(ay), bz = (float)(az), mz = (float)(-az);
+    float w0 = (float)(ff_add(c, ff_add(c, ff_mul(c, az, Z), ff_mul(c, ay, Y)), ff_mul(c, X, ax))),
+          w1 = (float)(ff_add(c, ff_mul(c, ff_add(c, Z, X), 0.0), Y)),
+          w2 = (float)(ff_add(c, ff_mul(c, Y, 0.0), ff_add(c, ff_mul(c, ax, Z), ff_mul(c, X, (double)mz))));
+    // 0x100ce8b0: constant + positionMultiplier * (target - pos) + velocityMultiplier * (target - vel), noise, falloff
+    double a0 = KF(0x14), a1 = KF(0x18), a2 = KF(0x1c), D0 = ff_sub(c, KF(0x44), (double)l0),
+           D1 = ff_sub(c, KF(0x48), (double)l1);
+    if (!ff_zero(c, K, 0x50)) {
+        double e0 = ff_sub(c, KF(0x74), (double)w0), e1 = ff_sub(c, KF(0x78), (double)w1),
+               e2 = ff_sub(c, KF(0x7c), (double)w2);
+        double t0 = ff_add(c, ff_add(c, ff_mul(c, KF(0x58), e2), ff_mul(c, KF(0x54), e1)), ff_mul(c, KF(0x50), e0));
+        double t1 = ff_add(c, ff_add(c, ff_mul(c, KF(0x64), e2), ff_mul(c, KF(0x60), e1)), ff_mul(c, KF(0x5c), e0));
+        double t2 = ff_add(c, ff_mul(c, KF(0x68), e0), ff_add(c, ff_mul(c, KF(0x6c), e1), ff_mul(c, KF(0x70), e2)));
+        a0 = (double)(float)(ff_add(c, (double)(float)(t0), a0));
+        a1 = (double)(float)(ff_add(c, t1, a1));
+        a2 = (double)(float)(ff_add(c, t2, a2));
+    }
+    if (!ff_zero(c, K, 0x20)) {
+        double u0 = ff_add(c, ff_add(c, ff_mul(c, KF(0x28), 0.0), ff_mul(c, KF(0x24), D1)), ff_mul(c, KF(0x20), D0));
+        double u1 = ff_add(c, ff_add(c, ff_mul(c, KF(0x34), 0.0), ff_mul(c, KF(0x30), D1)), ff_mul(c, KF(0x2c), D0));
+        double u2 = ff_add(c, ff_mul(c, KF(0x38), D0), ff_add(c, ff_mul(c, KF(0x3c), D1), ff_mul(c, KF(0x40), 0.0)));
+        a0 = (double)(float)(ff_add(c, u0, a0));
+        a1 = (double)(float)(ff_add(c, u1, a1));
+        a2 = (double)(float)(ff_add(c, u2, a2));
+    }
+    uint32_t s = ff_u(m, seed) * 0x7ff8a3edu + 0x2aa01d31u;    // 0x100ce820
+    memcpy(m + seed, &s, 4);
+    if (ff_u(K, 0x9c)) {
+        double n = ff_mul(c, (double)(s & 0xffff), (double)0x1.0001p-15f);
+        n = ff_sub(c, n, 1.0); n = ff_mul(c, n, KF(0x9c)); n = ff_add(c, n, 1.0);
+        a0 = (double)(float)(ff_mul(c, n, a0));
+        s >>= 8;
+    }
+    if (ff_u(K, 0xa0)) {
+        double n = ff_mul(c, (double)(s & 0xffff), (double)0x1.0001p-15f);
+        n = ff_sub(c, n, 1.0); n = ff_mul(c, n, KF(0xa0)); n = ff_add(c, n, 1.0);
+        a1 = (double)(float)(ff_mul(c, n, a1));
+        s >>= 8;
+    }
+    if (ff_u(K, 0xa4)) {
+        double n = ff_mul(c, (double)(s & 0xffff), (double)0x1.0001p-15f);
+        n = ff_sub(c, n, 1.0); n = ff_mul(c, n, KF(0xa4)); n = ff_add(c, n, 1.0);
+        a2 = (double)(float)(ff_mul(c, n, a2));
+    }
+    double c84 = KF(0x84), c88 = KF(0x88), c8c = KF(0x8c), c90 = KF(0x90), c94 = KF(0x94), c98 = KF(0x98);
+    double csum = ff_add(c, ff_add(c, ff_add(c, ff_add(c, ff_add(c, ff_mul(c, c84, c84), ff_mul(c, c90, c90)),
+               ff_mul(c, c88, c88)), ff_mul(c, c8c, c8c)), ff_mul(c, c94, c94)), ff_mul(c, c98, c98));
+    if (!(csum == 0.0)) {
+        float g0 = (float)(D0), g1 = (float)(D1);
+        double h = ff_sqrt(c, ff_add(c, ff_add(c, 0.0, ff_mul(c, (double)g1, (double)g1)),
+                                     ff_mul(c, (double)g0, (double)g0)));
+        double fa = ff_mul(c, ff_add(c, c84, ff_mul(c, c90, h)), h);
+        double fb = ff_add(c, ff_mul(c, ff_add(c, ff_mul(c, c98, h), c8c), h),
+                           ff_mul(c, ff_add(c, c88, ff_mul(c, c94, h)), h));
+        double q = ff_div(c, 1.0, ff_add(c, ff_add(c, fa, fb), 1.0));
+        a0 = (double)(float)(ff_mul(c, a0, q));
+        a1 = (double)(float)(ff_mul(c, a1, q));
+        a2 = (double)(float)(ff_mul(c, a2, q));
+    }
+    // 0x10001fd0: pose * radial frame {bx,0,mz, by,1,0, bz,0,bx}, then the force out of it
+    double R0 = (double)(float)(ff_add(c, ff_add(c, ff_mul(c, A(0), bx), ff_mul(c, A(2), bz)), ff_mul(c, A(1), by))),
+           R1 = (double)(float)(ff_add(c, ff_add(c, ff_mul(c, A(1), 1.0), ff_mul(c, 0.0, A(0))), ff_mul(c, A(2), 0.0))),
+           R2 = (double)(float)(ff_add(c, ff_add(c, ff_mul(c, A(1), 0.0), ff_mul(c, mz, A(0))), ff_mul(c, bx, A(2)))),
+           R3 = (double)(float)(ff_add(c, ff_add(c, ff_mul(c, A(4), by), ff_mul(c, bz, A(5))), ff_mul(c, A(3), bx))),
+           R4 = (double)(float)(ff_add(c, ff_add(c, ff_mul(c, A(4), 1.0), ff_mul(c, A(3), 0.0)), ff_mul(c, A(5), 0.0))),
+           R5 = (double)(float)(ff_add(c, ff_add(c, ff_mul(c, A(4), 0.0), ff_mul(c, bx, A(5))), ff_mul(c, A(3), mz))),
+           R6 = (double)(float)(ff_add(c, ff_add(c, ff_mul(c, A(6), bx), ff_mul(c, bz, A(8))), ff_mul(c, A(7), by))),
+           R7 = (double)(float)(ff_add(c, ff_add(c, ff_mul(c, 0.0, A(6)), ff_mul(c, A(8), 0.0)), ff_mul(c, A(7), 1.0))),
+           R8 = (double)(float)(ff_add(c, ff_add(c, ff_mul(c, bx, A(8)), ff_mul(c, 0.0, A(7))), ff_mul(c, mz, A(6))));
+    ff_sf(c, f, 0, ff_add(c, ff_mul(c, a0, R0), ff_add(c, ff_mul(c, a2, R2), ff_mul(c, a1, R1))));
+    ff_sf(c, f, 4, ff_add(c, ff_add(c, ff_mul(c, a2, R5), ff_mul(c, a0, R3)), ff_mul(c, a1, R4)));
+    ff_sf(c, f, 8, ff_add(c, ff_add(c, ff_mul(c, a0, R6), ff_mul(c, a2, R8)), ff_mul(c, a1, R7)));
+    // the linear kernel's torque is zero; only the signs of its products are left
+    ff_sf(c, t, 0, ff_add(c, ff_mul(c, 0.0, R2), ff_add(c, ff_mul(c, 0.0, R1), ff_mul(c, 0.0, R0))));
+    ff_sf(c, t, 4, ff_add(c, ff_add(c, ff_mul(c, 0.0, R5), ff_mul(c, 0.0, R4)), ff_mul(c, 0.0, R3)));
+    ff_sf(c, t, 8, ff_add(c, ff_mul(c, 0.0, R6), ff_add(c, ff_mul(c, 0.0, R7), ff_mul(c, 0.0, R8))));
+#undef A
+#undef KF
+    set_error(c, 0);    // TlsGetValue's side effect
+    c->r[EAX] = sp - 0x24u;    // f_100cb4f0 leaves f_10001fd0's stack-pointer argument in EAX
+    c->ret = ff_u(m, sp);
+    c->r[ESP] = sp + 28;
+    return 1;
+}
+int rn_ff_inside(Ctx *c) { return rn_kernel_hook(c, 2, ff_inside); }
+int rn_ff_cylinder(Ctx *c) { return rn_kernel_hook(c, 3, ff_cylinder); }

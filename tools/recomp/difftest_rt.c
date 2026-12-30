@@ -88,13 +88,12 @@ WEAK int rn_fast_dlmalloc(Ctx *c) { (void)c; return 0; }
 WEAK int rn_fast_dlfree(Ctx *c) { (void)c; return 0; }
 WEAK int rn_fast_dlmalloc_std4(Ctx *c) { (void)c; return 0; }
 WEAK int rn_fast_dlfree_std4(Ctx *c) { (void)c; return 0; }
+WEAK int rn_fast_loki_alloc(Ctx *c) { (void)c; return 0; }
+WEAK int rn_fast_loki_fixed_alloc(Ctx *c) { (void)c; return 0; }
+WEAK int rn_fast_loki_dealloc(Ctx *c) { (void)c; return 0; }
+WEAK int rn_fast_loki_vicinity(Ctx *c) { (void)c; return 0; }
+WEAK int rn_fast_loki_dodealloc(Ctx *c) { (void)c; return 0; }
 void rn_cheats_game_key(Ctx *c) { (void)c; }
-// Co-op event hooks are disabled in randomized Unicorn function comparisons; E2E exercises the real host bridge.
-void coop_hit_begin(Ctx *c) { (void)c; }
-void coop_hit_end(Ctx *c) { (void)c; }
-void coop_dmg_begin(Ctx *c) { (void)c; }
-void coop_dmg_commit(Ctx *c) { (void)c; }
-void coop_dmg_end(Ctx *c) { (void)c; }
 void rn_spin(void) {}   // the reference has no other thread
 // What host/fast.c reaches outside a host function under test (RN_DT_HOST=1): a guest call stops the run like an import.
 uint32_t call_guest_cdecl(Ctx *c, uint32_t fn, int n, const uint32_t *args) { (void)n; (void)args; c->halt = 2; c->halt_at = fn; c->why = "import"; return 0; }

@@ -4,6 +4,9 @@
 #                                               the address to open. name defaults to "play".
 #   tools/ship.sh build  <name>                 GOG full direct-wasm build + split + frozen web/ copy -> $BUILDS/<name>_split
 #                                               (fails if tools/recomp/x87gate.py finds a new x87 contract mismatch)
+#                                               RN_MOBILE_MEM=704: DS6 phone build, 704 MiB guest + 384 MiB host = 1,088 MiB (--mobile-mem)
+#   tools/ship.sh small  <name>                 add the 1,088 MiB DS6 engine (704+384 MiB; phones, 4 GB computers) to that build as wasm/small/;
+#                                               (override window with RN_MOBILE_MEM=<MiB>); refuses when the checkout is not the build's commit
 #   tools/ship.sh smoke  <name> [fast_test args] free port + per-host game lock; default: Chapter 2, 75 s, shot every 25 s
 #                                               (with args: URL query from QS, default ?chapter=2; QS= for the menu;
 #                                                TAG=x keeps runs/<name>_smoke_x apart; prints frame pacing p95/max;
@@ -79,16 +82,16 @@ build() {
     [ -n "$X" ] || lifter_bin
     cd "$ROOT"; local t0=$SECONDS gate
     mkdir -p "$A/mono" "$A/obj_cache"
-    # The gate compares the lifter's x87 contracts with the bytes of the exe, so its verdict holds until one of those changes.
-    local ok=$A/mono/x87gate_$( { md5 -q "$X" tools/recomp/*.py tools/recomp/*.tsv "$M2_PE_DIR"/* 2>/dev/null; git ls-files -s census/fn; git diff HEAD -- census/fn; } | md5 -q).ok
     if ! command -v re-rsi >/dev/null; then
         echo "ship: x87 contract gate skipped (it needs the re-rsi tool, not installed here)"; true &
-    elif [ -f "$ok" ]; then true & else (X2W="$X" python3 tools/recomp/x87gate.py > "$MONO.x87gate.log" 2>&1 && touch "$ok") & fi; gate=$!
-    # A build from an empty cache takes 34 s and gives the same bytes, so an overgrown cache is dropped, not curated.
+    else X2W="$X" python3 tools/recomp/x87gate.py --cache "$A/x87gate" > "$MONO.x87gate.log" 2>&1 & fi; gate=$!
+    # Over 2 GB, first the old lifter outputs go (170 MB each, 5 s to redo), so the compiled C (13 s and more) survives.
+    # A build from an empty cache gives the same bytes, so what is still overgrown is dropped, not curated.
+    [ "$(du -sm "$A/obj_cache" | cut -f1)" -lt 2000 ] || { ls -dt "$A/obj_cache"/x2w/* 2>/dev/null || true; } | tail -n +4 | tr '\n' '\0' | xargs -0 rm -rf
     [ "$(du -sm "$A/obj_cache" | cut -f1)" -lt 2000 ] || rm -rf "$A/obj_cache"/*
-    python3 tools/recomp/build_wasm.py --mode full --direct-wasm --superopt --fast-nan --branch-hints --fold --compact-mem \
+    python3 tools/recomp/build_wasm.py --mode full --direct-wasm --superopt --fast-nan --branch-hints --fold --compact-mem ${RN_MOBILE_MEM:+--mobile-mem $RN_MOBILE_MEM} \
         --names --split-loader --out-dir "$MONO" --pe-dir "$M2_PE_DIR" \
-        --obj-cache "$A/obj_cache" --x2w-bin "$X" > "$MONO.log" 2>&1 || { tail -20 "$MONO.log"; exit 1; }
+        --obj-cache "$A/obj_cache" --link-cache "$A/link_cache" --x2w-bin "$X" > "$MONO.log" 2>&1 || { tail -20 "$MONO.log"; exit 1; }
     rm -rf "$SPL"; mkdir -p "$SPL/wasm"
     cp -R "$MONO/img" "$SPL/img"
     cp "$MONO/wasm/mafia2.js" "$MONO/wasm/images.json" "$MONO/wasm/mafia2.wasm" "$SPL/wasm/"
@@ -96,8 +99,11 @@ build() {
     else echo "ship: no pipe seed (M2_SEED_REF unset): the page compiles its GPU pipelines as it meets them"; fi
     # serve_demo.py sends this one: the plain 110 MB do not fit Chrome's HTTP cache, and without a cached response it throws
     # away the optimized code it stored on the last visit. mafia2.cc serves Brotli.
-    zstd -q -f -T0 -9 "$SPL/wasm/mafia2.wasm"
+    local z; z=$A/link_cache/$(cat "$MONO/wasm/mafia2.link.sha256")/mafia2.wasm.zst
+    { [ -s "$z" ] || { zstd -q -f -T0 -9 "$MONO/wasm/mafia2.wasm" -o "$z.$$" && mv "$z.$$" "$z"; }; } 2>/dev/null && cp "$z" "$SPL/wasm/" ||
+        zstd -q -f -T0 -9 "$SPL/wasm/mafia2.wasm"     # the cache entry was pruned by another build
     wait $gate || { cat "$MONO.x87gate.log"; echo "ship: x87 contract gate failed (lifter miscompile class)"; exit 1; }
+    [ -s web/epoch_writer.wasm ] || bash tools/epoch/build.sh >/dev/null
     cp -R web "$SPL/web"                          # frozen: later web/ edits never change a shipped build
     # /ui/* loading screen art from the game's own files, as the publisher builds it (0.5 s)
     python3 tools/site/loading_assets.py "$GAME" -o "$SPL/web/ui" >/dev/null 2>"$MONO.ui.log" ||
@@ -105,6 +111,17 @@ build() {
     echo "$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- host web tools census || echo '+dirty')" > "$SPL/COMMIT"
     echo "ship: built $SPL from $(cat "$SPL/COMMIT") in $((SECONDS - t0)) s; $(tail -1 "$MONO.log" | cut -c1-120)"
     rm -rf "$MONO" "$MONO.ui.log"                 # the split is the build; the monolith is 150 MB of scratch
+}
+
+small() {   # the same commit with the DS6 704+384 = 1,088 MiB window (or RN_MOBILE_MEM override); web/boot.js picks the engine before it downloads one
+    [ -f "$SPL/wasm/mafia2.wasm" ] || { echo "ship: no build at $SPL"; exit 1; }
+    local full=$SPL want mm=${RN_MOBILE_MEM:-704}; want=$(cat "$SPL/COMMIT")
+    (MONO=$A/mono/${name}-small SPL=$BUILDS/${name}-small_split name=${name}-small RN_MOBILE_MEM=$mm
+     [ -f "$SPL/wasm/mafia2.wasm" ] || build     # RN_MOBILE_MEM=704 air build <name>-small leaves it here
+     [ "$(cat "$SPL/COMMIT")" = "$want" ] || { echo "ship: $full is $want, this checkout is $(cat "$SPL/COMMIT")"; exit 1; }
+     mkdir -p "$full/wasm/small"; cp "$SPL"/wasm/mafia2.js "$SPL"/wasm/mafia2.wasm "$SPL"/wasm/mafia2.wasm.zst "$full/wasm/small/"
+     rm -rf "$SPL") || exit 1
+    echo "ship: $full/wasm/small (${mm}+384 = $((mm + 384)) MiB) ready"
 }
 
 smoke() {
@@ -186,7 +203,7 @@ ab() {   # never quote a single run: 2026-12-14 had >= 6 verdicts that were nois
 }
 
 case $cmd in
-build) build ;; smoke) smoke "$@" ;; deploy) deploy ;; ab) ab "$@" ;;
+build) build ;; small) small ;; smoke) smoke "$@" ;; deploy) deploy ;; ab) ab "$@" ;;
 all) build; smoke "$@"; deploy ;;
 play)   # a build of this exact commit is reused; anything else is rebuilt
     want=$(cd "$ROOT" && echo "$(git rev-parse --short HEAD)$(git diff --quiet HEAD -- host web tools census || echo '+dirty')")

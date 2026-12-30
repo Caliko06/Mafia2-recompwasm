@@ -36,8 +36,8 @@ const OP_SYNC   = 7;
 
 // ---- Page thread entry point ----
 async function startPhysxGpuWorker(M, report, opts = {}) {
-  if (typeof Worker === 'undefined' || !(M.HEAPU8.buffer instanceof SharedArrayBuffer)) {
-    report('physx-gpu: Worker or SharedArrayBuffer unavailable');
+  if (typeof SharedArrayBuffer === 'undefined' || !(M.HEAPU8.buffer instanceof SharedArrayBuffer)) {
+    report('physx-gpu: SharedArrayBuffer unavailable');
     return null;
   }
   if (typeof M._rn_physx_gpu_ring !== 'function') {
@@ -49,12 +49,16 @@ async function startPhysxGpuWorker(M, report, opts = {}) {
     report('physx-gpu: _rn_physx_gpu_ring returned 0');
     return null;
   }
+  // Whatever goes wrong before the worker answers, the state must leave 0: guest threads wait on it (host/mafia.c).
+  const state = new Int32Array(M.HEAPU8.buffer, ringBase, 16);
+  const failed = () => { if (Atomics.compareExchange(state, PG_READY, 0, 2) === 0) Atomics.notify(state, PG_READY); };
   const dumpEnabled = Boolean(opts.dump);
   const dumpStep = Number(opts.dumpStep || 0) || 0;
   const profEnabled = Boolean(opts.prof);
   if (dumpEnabled) globalThis.RN_PHYSX_GPU_DUMPS = [];
 
-  const worker = new Worker('physx_gpu_worker.js');
+  let worker;
+  try { worker = new Worker('physx_gpu_worker.js'); } catch (e) { failed(); throw e; }
   await new Promise((resolve, reject) => {
     let settled = false;
     worker.onmessage = ({ data }) => {
@@ -96,6 +100,7 @@ async function startPhysxGpuWorker(M, report, opts = {}) {
     worker.onerror = e => {
       const msg = e?.message || 'physx_gpu_worker error';
       report('physx-gpu: worker error: ' + msg);
+      failed();
       if (!settled) { settled = true; reject(new Error(msg)); }
     };
     worker.postMessage({
@@ -108,6 +113,8 @@ async function startPhysxGpuWorker(M, report, opts = {}) {
     });
   }).catch(e => {
     report('physx-gpu: failed to start worker: ' + (e?.message || e));
+    failed();
+    throw e;
   });
   return worker;
 }
@@ -240,13 +247,14 @@ if (typeof window === 'undefined' && typeof importScripts === 'function') {
       Atomics.store(ctrl, PG_READY, 0);             // the game's pushes wait for the new device (host/mafia.c physx_ring_wait_ready)
       for (let tries = 0; ; tries++) {
         try { await openDevice(); break; } catch (e) {
-          if (tries >= 600) throw e;                // as long as web/gpu.js startGpu waits
+          if (tries >= 600 || Atomics.load(ctrl, PG_READY) === 2) throw e;                // as long as web/gpu.js startGpu waits
           await new Promise(f => setTimeout(f, 250));
         }
       }
     }
   }
 
+  let opened = false;
   async function openDevice() {
     pipelines.clear();
     if (!navigator.gpu) throw new Error('navigator.gpu unavailable in worker');
@@ -352,14 +360,16 @@ if (typeof window === 'undefined' && typeof importScripts === 'function') {
     }));
     postLog(`physx-gpu: WebGPU worker ready in ${(performance.now() - t0).toFixed(1)} ms (${compiled} compiled, ${failed} failed, devBuf=${devSize >> 20} MiB, shmLimit=${wantShm}, tsQuery=${hasTimestamp}, dump=${dumpEnabled})`);
     if (failed && !compiled) throw new Error('no PhysX kernel compiled');
-    // Steps pushed to a lost device are dropped and their syncs answered.
-    const head = Atomics.load(ctrl, PG_CMD_HEAD);
+    // Steps pushed to a lost device are dropped and their syncs answered. The first device keeps what waits for it: the arena.
+    const first = !opened, head = Atomics.load(ctrl, first ? PG_CMD_TAIL : PG_CMD_HEAD);
+    opened = true;
     for (let t = Atomics.load(ctrl, PG_CMD_TAIL); t !== head; t = (t + 1) | 0) {
       const e = ((t >>> 0) & (ringCap - 1)) * PG_ENTRY_WORDS;
       if (ringU32[e] === OP_SYNC) { Atomics.store(ctrl, PG_SYNC_DONE, ringU32[e + 1] | 0); Atomics.notify(ctrl, PG_SYNC_DONE); }
     }
     Atomics.store(ctrl, PG_CMD_TAIL, head);
-    Atomics.store(ctrl, PG_READY, 1);
+    // Given up on (host/mafia.c 180 s, page onerror): the game has dropped steps since, so coming back would write wrong results into it.
+    if (Atomics.compareExchange(ctrl, PG_READY, 0, 1) === 2) throw new Error('ready too late: the game goes on without it');
     Atomics.notify(ctrl, PG_READY);
   }
 
@@ -901,7 +911,7 @@ if (typeof window === 'undefined' && typeof importScripts === 'function') {
       initGpu(data).catch(e => {
         if (ctrl) {
           Atomics.store(ctrl, PG_READY, 2);
-          Atomics.notify(ctrl, PG_READY, 1);
+          Atomics.notify(ctrl, PG_READY);
         }
         self.postMessage({ type: 'init_error', message: e?.message || String(e) });
       });

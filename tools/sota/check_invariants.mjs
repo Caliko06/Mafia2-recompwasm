@@ -5,8 +5,10 @@ const root = new URL('../..', import.meta.url).pathname, rd = f => fs.readFileSy
 const body = (src, start, n = 4000) => { const i = src.indexOf(start); return i < 0 ? '' : src.slice(i, i + n); };
 const checks = [
   ['host/threads.c resume_run runs guest code without the host lock (gil_release .. rn_resume .. gil_acquire)', () => {
-    const b = body(rd('host/threads.c'), 'static void *resume_run('), r = b.indexOf('if (rn_par) gil_release();'), g = b.indexOf('rn_resume('), a = b.indexOf('if (rn_par) gil_acquire();');
-    return r > 0 && g > r && a > g; }],
+    const s = rd('host/threads.c'), b = body(s, 'static void *resume_run(', 1200), rest = body(s, 'static void resume_rest(', 800);
+    const r = b.indexOf('if (rn_par) gil_release();'), g = b.indexOf('rn_resume('), call = b.indexOf('resume_rest(');
+    const rg = rest.indexOf('rn_resume('), a = rest.indexOf('if (rn_par) gil_acquire();');
+    return r > 0 && g > r && call > g && rg > 0 && a > rg; }],
   ['web/boot.js the 4 x 1 GiB reload buffers are macOS only', () => {
     const s = rd('web/boot.js'), all = [...s.matchAll(/new ArrayBuffer\(2 \*\* 30\)/g)];
     return all.length === 1 && /if \(\/Macintosh\/\.test\(navigator\.userAgent\)[^\n]*\n[^\n]*new ArrayBuffer\(2 \*\* 30\)/.test(s); }],

@@ -425,7 +425,7 @@ def full(args: argparse.Namespace) -> None:
     link_flags = [
         "-O1", "-pthread", *(("--profiling-funcs",) if getattr(args, "names", False) else ()), f"-Wl,--threads={link_threads}", *memory,
         "-sSTACK_SIZE=4MB", "-sDEFAULT_PTHREAD_STACK_SIZE=4MB",
-        "-sPROXY_TO_PTHREAD=1", "-sPTHREAD_POOL_SIZE=32", "-sEXIT_RUNTIME=1",
+        "-sPROXY_TO_PTHREAD=1", "-sPTHREAD_POOL_SIZE=Module.rnPool||32", "-sEXIT_RUNTIME=1",
         "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sMODULARIZE=1", "-sEXPORT_NAME=Mafia2",
         "-sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAP32,HEAPU32,callMain,wasmMemory",
         "-sEXPORTED_FUNCTIONS=_main,_malloc,_free,_rn_gpu_mailbox,_rn_input_ring,_rn_audio_ring,_rn_io_layout,_rn_physx_gpu_ring",
@@ -641,6 +641,7 @@ def main() -> None:
     parser.add_argument("--dist-hosts", help="comma-separated compile hosts, e.g. 'local,air' or 'local:8,air:8'")
     parser.add_argument("--air", type=int, metavar="JOBS", help="distribute full build to ssh air (alias for --dist-hosts local,air:JOBS)")
     parser.add_argument("--obj-cache", nargs="?", const="", default=None, help="content-addressed .o cache dir (default: RN_OBJ_CACHE or <build>/obj_cache)")
+    parser.add_argument("--link-cache", type=Path, help="--direct-wasm: keep the last linked modules here and reuse one when no link input changed")
     parser.add_argument("--link-threads", type=int, help="wasm-ld --threads count (default: local worker count)")
     parser.add_argument("--force-link", action="store_true", help="always relink even when all inputs match mafia2.link.sha256")
     parser.add_argument("--emcc", help="emcc executable")
@@ -671,7 +672,12 @@ def main() -> None:
                         help="--direct-wasm: run x2w_rs fold (exact + parametric ICF, minimal LEB128) after link")
     parser.add_argument("--compact-mem", action="store_true",
                         help="--direct-wasm: 2.375 GiB compact zero-base SAB (2,048 MiB native guest + 384 MiB host, -40.6%% vs 4 GiB; low-RAM)")
+    parser.add_argument("--mobile-mem", type=int, nargs="?", const=704, default=0, metavar="GUEST_MIB",
+                        help="--compact-mem with a smaller guest window for phones (DS6: 704 MiB unless given) + 384 MiB host (= 1,088 MiB)")
     args = parser.parse_args()
+    if args.mobile_mem and not 640 <= args.mobile_mem < 1536:
+        parser.error("--mobile-mem takes 640 to 1535 MiB")
+    args.compact_mem = args.compact_mem or bool(args.mobile_mem)
     if (args.air is not None and args.air < 1) or (args.jobs is not None and args.jobs < 1) or (args.workers is not None and args.workers < 1):
         parser.error("parallel worker counts must be positive")
     if args.link_threads is not None and args.link_threads < 1:
@@ -712,11 +718,13 @@ def main() -> None:
             split_loader=args.split_loader,
             cache_dir=Path(args.obj_cache).expanduser() if args.obj_cache else None,
             force_link=args.force_link,
+            link_cache=args.link_cache.expanduser() if args.link_cache else None,
             superopt=args.superopt,
             fast_nan=args.fast_nan,
             gil=args.gil,
             fold=getattr(args, "fold", False),
             compact_mem=getattr(args, "compact_mem", False),
+            mobile_mem=args.mobile_mem,
             branch_hints=getattr(args, "branch_hints", False),
         )
         return

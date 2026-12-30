@@ -106,6 +106,10 @@ static int host_nolock(const Api *a) {
     if (strcasecmp(a->dll, "kernel32.dll")) return 0;
     if (!strcmp(a->name, "EnterCriticalSection") || !strcmp(a->name, "TryEnterCriticalSection") ||
         !strcmp(a->name, "LeaveCriticalSection")) return 2;  // packed sections need the serialized path
+    if (!strcmp(a->name, "SetEvent") || !strcmp(a->name, "ResetEvent") ||
+        !strcmp(a->name, "ReleaseSemaphore")) return 6;      // per-Handle atomic futex signalers
+    if (!strcmp(a->name, "WaitForSingleObject") ||
+        !strcmp(a->name, "WaitForSingleObjectEx")) return 7; // per-Handle atomic futex wait (gm fallback for non-event/sem)
     for (int k = 0; ok[k]; k++) if (!strcmp(a->name, ok[k])) return 1;
     return 0;
 }
@@ -311,11 +315,22 @@ static int busy_slot(Ctx *c) {
     return slot;
 }
 // host/snap.c: where guest thread `tid` stands (0 when it never called an API).
+void dispatch_set_in(uint32_t in_val) {
+    if (__builtin_expect(slot >= 0, 1)) __atomic_store_n(&busy[slot].in, in_val, __ATOMIC_SEQ_CST);
+}
 int dispatch_thread_state(uint32_t tid, uint32_t *api, uint32_t *in, uint32_t *cb) {
     for (int k = 0; k < nbusy && k < MAX_BUSY; k++)
-        if (busy[k].tid == tid) { *api = busy[k].api; *in = busy[k].in; *cb = busy[k].cb; return 1; }
+        if (busy[k].tid == tid) {
+            *api = busy[k].api;
+            *in = __atomic_load_n(&busy[k].in, __ATOMIC_SEQ_CST);
+            *cb = busy[k].cb;
+            return 1;
+        }
     return 0;
 }
+// host/park.inc: a guest thread that moves to another host thread takes its busy[] record along.
+int dispatch_slot_get(void) { return slot; }
+void dispatch_slot_set(int s) { slot = s; }
 // host/threads.c resume_run: a restored thread's trampoline stands in for the call_guest of its thread proc.
 void dispatch_callback_depth(Ctx *c, int d) { int bs = busy_slot(c); if (bs >= 0) busy[bs].cb += (uint32_t)d; }
 const char *dispatch_api_name(uint32_t k) { return k < (uint32_t)nhosts ? hosts[k].name : "?"; }
@@ -344,7 +359,9 @@ static void call_host(Ctx *c, uint32_t target) {
     gil_slice();
     if (__builtin_expect(slot >= 0, 1)) busy[slot].in = 1;
     c->skipped = 0;
-    int need_d3d = h->nolock >= 3;
+    // Only the d3d9 kinds (3, 4, 5). 6 and 7 are SetEvent and WaitForSingleObject: with `>= 3` a thread that entered a wait while
+    // a save was quiescing slept with d3d9_lock held, and every d3d9 call of the game stopped until its event came.
+    int need_d3d = h->nolock >= 3 && h->nolock <= 5;
     if (need_d3d) d3d9_lock();
     uint32_t v = h->fn(c);
     if (need_d3d) d3d9_unlock();
@@ -376,6 +393,29 @@ static void call_host_par(Ctx *c, uint32_t target) {
             uint32_t v = h->fn(c);
             if (__builtin_expect(rn_prof_va_on, 0)) rn_prof_va_leave(prof);
             if (__builtin_expect(c->halt, 0)) { if (!c->halt_at) c->halt_at = ra; return; }
+            c->ret = ra;
+            c->r[ESP] += 4 + (h->nargs > 0 ? 4u * (uint32_t)h->nargs : 0);
+            c->r[EAX] = v;
+            return;
+        }
+        if ((nl == 6 || nl == 7) &&
+            __builtin_expect(!rn_snap_stop && !at_f, 1) &&
+            guest_ok(c, c->r[ESP], nl == 7 ? 12 : 8)) {
+            HostEntry *h = &hosts[k];
+            uint32_t ra = ld(c, c->r[ESP], 4);
+            uint64_t prof = __builtin_expect(rn_prof_va_on, 0) ? rn_prof_va_note_ra(ra) : 0;
+            if (__builtin_expect(__c11_atomic_load(&h->calls, __ATOMIC_RELAXED) == 0, 0)) __c11_atomic_store(&h->calls, 1, __ATOMIC_RELAXED);
+            if (nl == 7) {
+                busy_slot(c);
+                if (__builtin_expect(slot >= 0, 1)) { busy[slot].api = k; busy[slot].ra = ra; busy[slot].seq = ++busy_seq; }
+            }
+            c->skipped = 0;
+            uint32_t v = h->fn(c);
+            if (__builtin_expect(rn_prof_va_on, 0)) rn_prof_va_leave(prof);
+            if (__builtin_expect(rn_snap_stop, 0)) snap_hold();
+            if (nl == 7) dispatch_set_in(0);
+            if (__builtin_expect(c->halt, 0)) { if (!c->halt_at) c->halt_at = ra; return; }
+            if (__builtin_expect(c->skipped, 0)) return;
             c->ret = ra;
             c->r[ESP] += 4 + (h->nargs > 0 ? 4u * (uint32_t)h->nargs : 0);
             c->r[EAX] = v;
@@ -551,6 +591,21 @@ __attribute__((constructor)) static void pcache_init(void) {
 __attribute__((constructor)) static void x2w_tab_init(void) { fn_tab_build(); }
 #endif
 
+// The game's own race: a resource load (0x12fe000) points the allocator global [0x1ac18f8] at its allocator and clears it
+// again under a lock, while the post-load step of another thread reads it twice with no lock, between calls to two getters.
+// Cleared in between, the second call goes through a null object. Field stop on main1224s, 4517 s and 5546 s into play.
+// At these six return sites the getters take no stack arguments and feed only statistics, so 0 is a safe answer.
+// Returns 1 if the call was answered. tools/compat/alloc_race.js forces it.
+static int null_getter(Ctx *c) {
+    if (!guest_ok(c, c->r[ESP], 4)) return 0;
+    uint32_t ra = ld(c, c->r[ESP], 4);
+    if (ra != 0x012af07d && ra != 0x012af08a && ra != 0x012afea0 && ra != 0x012afeaf &&
+        ra != 0x01288f67 && ra != 0x01288f76) return 0;
+    rn_log("null getter at return %08x: the allocator global was cleared by another thread, going on", ra);
+    c->r[EAX] = 0; c->r[ESP] += 4; c->ret = ra;      // without ret the caller takes it for a return to somewhere else and the game ends
+    return 1;
+}
+
 static void call_guest_slow(Ctx *c, uint32_t target);
 void rn_call_slow(Ctx *c, uint32_t target) {
     if (target >= HOST_BASE) { call_host_par(c, target); return; }
@@ -587,6 +642,7 @@ static void call_guest_slow(Ctx *c, uint32_t target) {
         rn_enter(c, &fn_tab[i]);
         return;
     }
+    if (!target && null_getter(c)) return;
     c->halt_at = target;
     char hex[2 * 32 + 1] = "";
     for (uint32_t k = 0; k < 32 && (uint64_t)target + k < c->memsz; k++) snprintf(hex + 2 * k, 3, "%02x", c->mem[target + k]);

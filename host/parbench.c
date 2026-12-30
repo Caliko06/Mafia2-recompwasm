@@ -3,7 +3,7 @@
 // For T = 1, 2, 4, 8 host threads, each with its own guest stack, inflates every block RN_PARBENCH_REPS times (default 20)
 // through the GOG exe's statically linked zlib 1.2.3: inflateInit2_ 0x6126b0, inflate 0x6128a0, inflateEnd 0x613db0
 // (the SDS block reader 0x60b740 calls them; host-side allocation through z_stream.zalloc/zfree).
-// inflate is answered by host/fast.c rn_fast_inflate; RN_NO_FAST_INFLATE=1 measures the lifted body. Prints wall time and MB/s
+// inflate is answered by host/fast.c rn_fast_inflate;  Prints wall time and MB/s
 // per T and an FNV-1a checksum of all output, which must match across T, builds and modes. Under the GIL (non-RN_PAR build
 // or RN_GIL=1) the threads take turns; under rn_par they run at once. GOG target only.
 #include <pthread.h>

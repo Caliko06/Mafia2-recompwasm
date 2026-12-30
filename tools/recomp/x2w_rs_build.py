@@ -507,16 +507,77 @@ def write_dispatch_table(all_addrs: list[int], c_addrs: list[int], out_c: Path) 
     atomic_write_text(out_c, "\n".join(lines) + "\n")
 
 
-def compile_c_one(args: tuple[list[str], str, str, list[str]]) -> tuple[str, float, int]:
-    cc_prefix, src_s, obj_s, flags = args
+LINK_CACHE_KEEP = 4                              # ~130 MB each
+IR_FLAGS = ("-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes", "-Xclang", "-emit-llvm-uselists", "-o", "-")
+IR_NAME_RE = re.compile(rb"^(?:; ModuleID|source_filename) = .*\n", re.M)
+IR_SRCLOC_RE = re.compile(rb"!srcloc !(\d+)")
+
+
+def strip_ir(text: bytes) -> bytes:
+    """The module without what only names or locates its source: the file name, and the source offset clang attaches to
+    each inline asm for error messages (it moves with every edit above it). Offsets keep their node numbers, so two asm
+    statements still differ exactly when they did."""
+    text = IR_NAME_RE.sub(b"", text, count=2)
+    nodes = set(IR_SRCLOC_RE.findall(text))
+    if not nodes:
+        return text
+    rest = IR_SRCLOC_RE.sub(b"", text)
+    for n in nodes:
+        if len(re.findall(rb"!" + n + rb"\b", rest)) == 1:     # its own definition: nothing but !srcloc uses it
+            text = re.sub(rb"(?m)^!" + n + rb" = !\{i64 \d+(?:, i64 \d+)*\}$", b"!" + n + b" = srcloc", text)
+    return text
+
+
+def ir_key(cc_prefix: list[str], src_s: str, flags: list[str], sig: bytes) -> str | None:
+    """Key of the module clang hands to the optimizer: the front end (~0.2 CPU s) has already dropped comments and every
+    declaration, macro and inline this file does not use, and all the rest of the compile (up to 60 s) reads only this.
+    None when the front end fails: the real compile then reports the error."""
+    r = subprocess.run([*cc_prefix, *flags, *IR_FLAGS, src_s], capture_output=True)
+    if r.returncode != 0:
+        return None
+    h = hashlib.sha256(b"ir_v1\0" + sig + b"\0")
+    h.update("\0".join([*cc_prefix, *(f for f in flags if not f.startswith("-I"))]).encode("utf-8") + b"\0")
+    h.update(strip_ir(r.stdout))
+    return h.hexdigest()
+
+
+def link_or_copy(src: Path, dst: Path) -> None:
+    dst.unlink(missing_ok=True)
+    try:
+        os.link(src, dst)
+    except OSError:                              # exFAT has no hard links
+        shutil.copyfile(src, dst)
+
+
+def clone_file(src: Path, dst: Path) -> None:
+    """Copy; on APFS a clone, which writes no data."""
+    dst.unlink(missing_ok=True)
+    if sys.platform != "darwin" or subprocess.run(["cp", "-c", str(src), str(dst)], capture_output=True).returncode != 0:
+        shutil.copyfile(src, dst)
+
+
+def compile_c_one(args: tuple[list[str], str, str, list[str], Path, bytes]) -> tuple[str, float, int, bool]:
+    """Compile src into obj, or reuse the object of an earlier source that gave the same IR. True = really compiled."""
+    cc_prefix, src_s, obj_s, flags, ir_dir, sig = args
     t0 = time.monotonic()
     obj_p = Path(obj_s)
     obj_p.parent.mkdir(parents=True, exist_ok=True)
     tmp_p = obj_p.with_name(f"{obj_p.name}.{os.getpid()}.{threading.get_ident()}.tmp.o")
     try:
-        r = subprocess.run([*cc_prefix, *flags, "-c", src_s, "-o", str(tmp_p)], capture_output=True, text=True)
-        if r.returncode != 0:
-            raise RuntimeError(f"compile failed on {src_s}:\n{r.stderr[:4000]}")
+        key = ir_key(cc_prefix, src_s, flags, sig)
+        ir_obj = ir_dir / key[:2] / f"{key}.o" if key else None
+        built = not (ir_obj and ir_obj.is_file() and ir_obj.stat().st_size > 0)
+        if built:
+            r = subprocess.run([*cc_prefix, *flags, "-c", src_s, "-o", str(tmp_p)], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError(f"compile failed on {src_s}:\n{r.stderr[:4000]}")
+            if ir_obj:
+                ir_obj.parent.mkdir(parents=True, exist_ok=True)
+                ir_tmp = ir_obj.with_name(tmp_p.name)
+                link_or_copy(tmp_p, ir_tmp)
+                os.replace(ir_tmp, ir_obj)
+        else:
+            link_or_copy(ir_obj, tmp_p)
         os.replace(tmp_p, obj_p)
     except Exception:
         try:
@@ -524,7 +585,7 @@ def compile_c_one(args: tuple[list[str], str, str, list[str]]) -> tuple[str, flo
         except FileNotFoundError:
             pass
         raise
-    return Path(src_s).name, time.monotonic() - t0, obj_p.stat().st_size
+    return Path(src_s).name, time.monotonic() - t0, obj_p.stat().st_size, built
 
 
 def _finalize_cached_dir(staging: Path, final_dir: Path) -> Path:
@@ -568,10 +629,12 @@ def build_rust_10img(
     extra_c_only: list[int] | None = None,
     cache_dir: Path | None = None,
     force_link: bool = False,
+    link_cache: Path | None = None,
     superopt: bool = False,
     fast_nan: bool = False,
     gil: bool = False,
     compact_mem: bool = False,
+    mobile_mem: int = 0,
 ) -> dict:
     t_total = time.monotonic()
     out_dir = out_dir.resolve()
@@ -597,13 +660,20 @@ def build_rust_10img(
     base, guest_end = guest_window()
     mem_end = 0xffff0000
     if compact_mem:
-        # Low-RAM zero-base profile: 1,536 MiB guest + 384 MiB host = 1,920 MiB (30,720 pages), all of it commit charge on
+        # Low-RAM zero-base profile: 1,280 MiB guest + 512 MiB host = 1,792 MiB, all of it commit charge on
         # Windows. Guest: images end at 0x11000000 (272 MiB), and VirtualAlloc fills the 226 MiB hole below PhysXCore first
-        # (host/win32.c image_hole), which leaves 1,490 MiB for heap + VirtualAlloc. Highest use measured: 945 MiB (heap 400 +
-        # VirtualAlloc 545, quality preset). The 1,152 MiB window of 2026-12-14 had 880 MiB and no hole, and ran out at
-        # 549 s. Host: 340 MiB measured after a Quick Save, so 384 stays. tools/mem/image_hole_test.sh replays these sizes.
-        guest_end = 0x60000000
-        mem_end = 0x78000000
+        # (host/win32.c image_hole), which leaves 1,234 MiB for heap + VirtualAlloc. Highest use measured: 945 MiB (heap 400 +
+        # VirtualAlloc 545, quality preset), 248 of them TinyAlloc reserve that rn_tiny_pool gives back below 1,536 MiB. The 1,152 MiB window of 2026-12-14 had 880 MiB and no hole, and ran out at
+        # 549 s. Host: 340 MiB measured after a Quick Save, and with 384
+        # players hit Aborted(OOM) from 20 min on, the second cause of stops in play (field, 2026-12-23): 512. tools/mem/image_hole_test.sh replays these sizes.
+        guest_end = 0x50000000
+        mem_end = 0x70000000
+        if mobile_mem:
+            # Phones: mobile_mem MiB of guest + 384 MiB host (DS6: 704 + 384 = 1,088 MiB, under ~1,200 MB iOS Jetsam;
+            # legacy small build was 960 + 384 = 1,344 MiB). rn_tiny_pool gives back 248 MiB the game reserves and never
+            # commits. Loads, margins and what is not proven: census/AXIOM_LAB_2026-12-27.md, census/MOBILE_SURVIVAL_BREAKTHROUGH.md.
+            guest_end = mobile_mem << 20
+            mem_end = guest_end + (384 << 20)
     mem_defines = [f"-DRN_GUEST_END={hex(guest_end)}u", f"-DRN_MEM_END={hex(mem_end)}u"] if compact_mem else []
     bases, heap_lo = target.bases()
 
@@ -662,12 +732,12 @@ def build_rust_10img(
         c_only_set.update(extra_c_only)
     mid_hooks_set = set(patches.MID_HOOKS.keys())
 
-    x2w_sha, x2w_sz, x2w_mtime_ns = stat_cache.sha256(x2w_bin)
+    x2w_sha = stat_cache.sha256(x2w_bin)[0]
     tsv_paths = sorted(tsv_dir.glob("*.tsv"))
     tsv_hashes = [(p.name, stat_cache.sha256(p)[0]) for p in tsv_paths]
 
     s1h = hashlib.sha256(b"x2w_rs_stage1_v2\0--inline\0--intrinsics\0")
-    s1h.update(f"x2w:{x2w_sha}:{x2w_sz}:{x2w_mtime_ns}\0base:{hex(base)}:{hex(guest_end)}\0".encode("utf-8"))
+    s1h.update(f"x2w:{x2w_sha}\0base:{hex(base)}:{hex(guest_end)}\0".encode("utf-8"))
     for fname in GOG_10_ORDER:
         s1h.update(f"pe:{fname}:{pe_hashes[fname][0]}\0".encode("utf-8"))
     for nm, dig in tsv_hashes:
@@ -685,7 +755,8 @@ def build_rust_10img(
     if hot_tab.is_file():
         x2w_extra += ["--hot-tab", str(hot_tab)]
         s1h.update(("hot_tab:" + hashlib.sha256(hot_tab.read_bytes()).hexdigest() + "\0").encode("utf-8"))
-    s1h.update(("extra:" + ",".join(x2w_extra) + "\0").encode("utf-8"))
+    # No absolute path in a key: it made every worktree run the whole batch again for the same inputs.
+    s1h.update(("extra:" + ",".join(x for x in x2w_extra if x != str(hot_tab)) + "\0").encode("utf-8"))
     stage1_key = s1h.hexdigest()
 
     stage1_dir = x2w_cache_root / stage1_key
@@ -784,7 +855,7 @@ def build_rust_10img(
     # Stage 2: Check content-addressed cache for fallback .o bundle first (skips BOTH lift AND emcc).
     t2 = time.monotonic()
     fblh = hashlib.sha256(b"fb_lift_v1\0")
-    fblh.update(fb_json_bytes)
+    fblh.update(json.dumps([{**r, "extra_tsv": Path(r.get("extra_tsv") or "").name} for r in fb_json["images"]], sort_keys=True).encode("utf-8"))
     fblh.update(_hash_lifter_scripts())
     fblh.update(f"shards:{EXE_FALLBACK_SHARDS}\0".encode("utf-8"))
     fblh.update(f"nantrace:{os.environ.get('X2W_NAN_TRACE', '')}\0".encode("utf-8"))  # lift.py NAN_TRACE
@@ -879,19 +950,28 @@ def build_rust_10img(
 
     # Stage 3: Compile ONLY cache-missing fallback C shards + host/*.c + tables in parallel with emcc/clang.
     t3 = time.monotonic()
-    compile_tasks: list[tuple[list[str], str, str, list[str]]] = []
+    compile_tasks: list[tuple[list[str], str, str, list[str], Path, bytes]] = []
+    ir_dir = cache_root / "ir"
 
     fb_staging_dir: Path | None = None
+    fb_shard_objs: list[Path] = []
     if not fb_obj_hit:
         fb_staging_dir = fb_obj_cache_root / f"{fb_obj_key}.tmp.{os.getpid()}"
         if fb_staging_dir.exists():
             shutil.rmtree(fb_staging_dir, ignore_errors=True)
         fb_staging_dir.mkdir(parents=True, exist_ok=True)
-        fb_objs = []
+        fb_objs = [fb_staging_dir / (src.stem + ".o") for src in fb_c_files]
+        # The bundle key above changes with every lifter binary, .tsv or patches.py edit, while the C of most shards stays
+        # the same: each shard is also cached by its own text, so only the ones that really changed compile.
         for src in fb_c_files:
-            o = fb_staging_dir / (src.stem + ".o")
-            fb_objs.append(o)
-            compile_tasks.append((compile_prefix, str(src), str(o), lifted_flags))
+            kh = hashlib.sha256(b"fb_shard_v1\0" + comp_sig + b"\0")
+            kh.update("\0".join(norm_lifted_flags).encode("utf-8") + b"\0" + rt_inc_digest)
+            kh.update(src.name.encode("utf-8") + b"\0" + src.read_bytes())
+            key = kh.hexdigest()
+            fb_shard_objs.append(obj_cache_dir / key[:2] / f"{key}.o")
+            if not (fb_shard_objs[-1].is_file() and fb_shard_objs[-1].stat().st_size > 0):
+                compile_tasks.append((compile_prefix, str(src), str(fb_shard_objs[-1]), lifted_flags, ir_dir, comp_sig))
+    fb_compiled = len(compile_tasks)
 
     host_sources = [host_dir / Path(p).name for p in HOST_SRCS] + [image_table_c]
     host_objs: list[Path] = []
@@ -920,7 +1000,7 @@ def build_rust_10img(
             host_hits += 1
         else:
             host_misses += 1
-            compile_tasks.append((compile_prefix, str(src), str(o), host_flags))
+            compile_tasks.append((compile_prefix, str(src), str(o), host_flags, ir_dir, comp_sig))
 
     host_objs.append(disp_o)
     host_keys.append(disp_key)
@@ -928,22 +1008,27 @@ def build_rust_10img(
         host_hits += 1
     else:
         host_misses += 1
-        compile_tasks.append((compile_prefix, str(dispatch_c), str(disp_o), table_flags))
+        compile_tasks.append((compile_prefix, str(dispatch_c), str(disp_o), table_flags, ir_dir, comp_sig))
 
     slowest: list[tuple[float, str]] = []
+    ir_hits = 0
     if len(compile_tasks) == 1:
-        nm, dt, _sz = compile_c_one(compile_tasks[0])
+        nm, dt, _sz, built = compile_c_one(compile_tasks[0])
+        ir_hits += not built
         slowest.append((dt, nm))
     elif compile_tasks:
         compile_tasks.sort(key=lambda t: -Path(t[1]).stat().st_size)
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(compile_tasks))) as ex:
             futs = [ex.submit(compile_c_one, t) for t in compile_tasks]
             for fut in concurrent.futures.as_completed(futs):
-                nm, dt, _sz = fut.result()
+                nm, dt, _sz, built = fut.result()
+                ir_hits += not built
                 slowest.append((dt, nm))
     slowest.sort(reverse=True)
 
     if fb_staging_dir is not None:
+        for cached, o in zip(fb_shard_objs, fb_objs):
+            shutil.copyfile(cached, o)
         atomic_write_text(
             fb_staging_dir / "manifest.json",
             json.dumps({"objs": [o.name for o in fb_objs], "lift_failed": lift_failed}),
@@ -956,8 +1041,8 @@ def build_rust_10img(
     host_obj_bytes = sum(o.stat().st_size for o in host_objs)
     top3 = ", ".join(f"{nm}:{dt:.2f}s" for dt, nm in slowest[:3]) if slowest else "all cached"
     print(
-        f"[stage 3] emcc compile (compiled {len(compile_tasks)}, "
-        f"fb={'HIT' if fb_obj_hit else f'{len(fb_objs)} built'}={fb_obj_bytes/1048576:.2f} MiB, "
+        f"[stage 3] emcc compile (compiled {len(compile_tasks) - ir_hits}, {ir_hits} same IR, "
+        f"fb={'HIT' if fb_obj_hit else f'{fb_compiled} of {len(fb_objs)} built'}={fb_obj_bytes/1048576:.2f} MiB, "
         f"host/tables={host_hits} hit/{host_misses} miss={host_obj_bytes/1048576:.2f} MiB): "
         f"{t_emcc:.3f}s ({top3})",
         flush=True,
@@ -976,18 +1061,18 @@ def build_rust_10img(
         # Zero-base guest (host/rt.h RN_GUARD): host static data, stack and heap start above the guest window.
         f"-sINITIAL_MEMORY={mem_end}", "-sALLOW_MEMORY_GROWTH=0", f"-sGLOBAL_BASE={guest_end}",
         *(["-sSTACK_SIZE=2MB", "-sDEFAULT_PTHREAD_STACK_SIZE=1MB"] if compact_mem else ["-sSTACK_SIZE=4MB", "-sDEFAULT_PTHREAD_STACK_SIZE=4MB"]),
-        "-sPROXY_TO_PTHREAD=1", "-sPTHREAD_POOL_SIZE=32", "-sEXIT_RUNTIME=1",
+        "-sPROXY_TO_PTHREAD=1", "-sPTHREAD_POOL_SIZE=Module.rnPool||32", "-sEXIT_RUNTIME=1",
         "-sERROR_ON_UNDEFINED_SYMBOLS=1", "-sMODULARIZE=1", "-sEXPORT_NAME=Mafia2",
         "-sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU8,HEAP32,HEAPU32,callMain,wasmMemory",
         "-sEXPORTED_FUNCTIONS=_main,_malloc,_free,_rn_gpu_mailbox,_rn_input_ring,_rn_audio_ring,_rn_io_layout,_rn_physx_gpu_ring",
         "-sFORCE_FILESYSTEM=1", "-sENVIRONMENT=web,worker",
     ]
-    lh = hashlib.sha256(b"link_v1\0")
+    lh = hashlib.sha256(b"link_v2_trapsig\0")
     lh.update(comp_sig + b"\0")
     lh.update("\0".join(link_flags).encode("utf-8") + b"\0")
     if split_loader:
         lh.update((ROOT / "web/split_loader.js").read_bytes() + b"\0")
-    lh.update(f"opt:{int(run_wasm_opt)}:names:{int(names)}:fold:{2 if fold else 0}\0".encode("utf-8"))
+    lh.update(f"opt:{int(run_wasm_opt)}:names:{int(names)}:fold:{2 if fold else 0}:hints:{int(branch_hints)}\0".encode("utf-8"))
     lh.update(f"s1:{stage1_key}\0fb:{fb_obj_key}\0".encode("utf-8"))
     for k in host_keys:
         lh.update(k.encode("ascii") + b"\0")
@@ -1004,6 +1089,20 @@ def build_rust_10img(
         and link_stamp.read_text().strip() == link_sig
     )
 
+    # The linked module depends only on link_sig, never on out_dir: a web/ or tools edit takes the one of an earlier build.
+    link_entry = link_cache / link_sig if link_cache else None
+    link_files = [out_js, out_wasm, *([wasm_dir / "fold.json"] if fold else [])]
+    link_reused = False
+    if link_entry and not link_hit and not force_link and (link_entry / "_complete").is_file():
+        try:
+            for f in link_files:
+                clone_file(link_entry / f.name, f)
+            os.utime(link_entry)                 # newest = last used
+            atomic_write_text(link_stamp, link_sig + "\n")
+            link_hit = link_reused = True
+        except OSError:                          # another build is pruning it: link as usual
+            pass
+
     t_wo = 0.0
     if link_hit:
         t_link = time.monotonic() - t4
@@ -1017,6 +1116,19 @@ def build_rust_10img(
         rsp = wasm_dir / "objects.rsp"
         rsp.write_text("\n".join(str(o) for o in all_objs) + "\n")
         subprocess.run([cc, f"@{rsp}", "-o", str(out_js), *link_flags], check=True)
+        # Preserve WASM trap function frames (e.g. @x2w_5f6020:ac1d3e) when pthread worker catch rethrows to page/RUM.
+        js_txt = out_js.read_text(encoding="utf-8")
+        old_catch = "if (runtimeInitialized) __emscripten_thread_crashed();\n      throw ex;"
+        new_catch = (
+            "if (runtimeInitialized) __emscripten_thread_crashed();\n"
+            "      if (ex instanceof WebAssembly.RuntimeError) {\n"
+            "        const _f = [...String(ex.stack).matchAll(/(?:at (?:.*?\\.wasm\\.)?([\\w$.]+) \\()?\\S*?wasm-function\\[(\\d+)\\]:0x([0-9a-f]+)/g)].slice(0, 4);\n"
+            "        if (_f.length) throw new WebAssembly.RuntimeError(ex.message + ' @' + _f.map(m => (/^x2w|^rn_/.test(m[1]) ? m[1] : 'f' + m[2]) + ':' + m[3]).join('<'));\n"
+            "      }\n"
+            "      throw ex;"
+        )
+        if old_catch in js_txt:
+            out_js.write_text(js_txt.replace(old_catch, new_catch, 1), encoding="utf-8")
         t_link = time.monotonic() - t4
         wasm_bytes_pre = out_wasm.stat().st_size
         print(f"[stage 4] emcc/wasm-ld link: {t_link:.3f}s | mafia2.wasm = {wasm_bytes_pre} B ({wasm_bytes_pre/1048576:.2f} MiB)", flush=True)
@@ -1054,6 +1166,15 @@ def build_rust_10img(
 
         atomic_write_text(link_stamp, link_sig + "\n")
         wasm_bytes = out_wasm.stat().st_size
+        if link_entry:
+            staging = link_cache / f"{link_sig}.tmp.{os.getpid()}"
+            staging.mkdir(parents=True, exist_ok=True)
+            for f in link_files:
+                clone_file(f, staging / f.name)
+            _finalize_cached_dir(staging, link_entry)
+            old = sorted((d for d in link_cache.iterdir() if (d / "_complete").is_file()), key=lambda d: d.stat().st_mtime)
+            for d in old[:-LINK_CACHE_KEEP]:
+                shutil.rmtree(d, ignore_errors=True)
 
     images_json_text = json.dumps(images)
     images_json_path = wasm_dir / "images.json"
@@ -1087,8 +1208,10 @@ def build_rust_10img(
             "stage2_disp_hit": disp_hit,
             "stage3_host_hits": host_hits,
             "stage3_host_misses": host_misses,
-            "stage3_compiled": len(compile_tasks),
+            "stage3_compiled": len(compile_tasks) - ir_hits,
+            "stage3_same_ir": ir_hits,
             "stage4_link_hit": link_hit,
+            "stage4_link_reused": link_reused,
         },
         "timing_s": {
             "stage0_image_tables": round(t_img, 3),

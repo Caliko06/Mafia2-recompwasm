@@ -73,7 +73,7 @@
           color:var(--ink); font-family:var(--serif); cursor:pointer; outline:none; transition:opacity 240ms ease-out }
   #card[data-state="ready"] { background:transparent }
   #card[data-state="gone"] { opacity:0; pointer-events:none }
-  #card[data-state="error"] { cursor:default; background:#000 }
+  #card[data-state="error"] { cursor:default; background:#000; overflow:auto }
   .box16 { position:absolute; left:50%; top:50%; width:min(100vw, calc(100vh * 16 / 9)); aspect-ratio:16 / 9;
            transform:translate(-50%, -50%); pointer-events:none }
   #card .boot img { position:absolute; display:block }
@@ -115,13 +115,23 @@
   #card[data-state="error"] .err { display:flex }
   #card .err h2 { margin:0; font-weight:400; font-size:22px; color:var(--ink) }
   #card .err p { margin:0; max-width:44ch; font-size:15px; line-height:1.5; color:var(--ink-2) }
+  #card .err #errTip { color:var(--ink) }
   #card .err .code { font-size:12px; letter-spacing:.12em; text-transform:uppercase; color:var(--ink-3) }
   #card .err .row { display:flex; gap:12px; flex-wrap:wrap; justify-content:center }
-  #card .err button { padding:10px 20px; border:1px solid var(--line); background:transparent; color:var(--ink); font:inherit; font-size:14px;
+  #card .err :is(button, a) { padding:10px 20px; border:1px solid var(--line); background:transparent; color:var(--ink); font:inherit; font-size:14px;
                       letter-spacing:.16em; text-transform:uppercase; cursor:pointer; transition:transform 120ms ease-out, border-color 160ms ease-out }
-  #card .err button:hover, #card .err button:focus-visible { border-color:var(--ink); outline:none }
-  #card .err button:active { transform:scale(0.97) }
-  #card .err button.primary { border-color:var(--warn) }
+  #card .err :is(button, a):hover, #card .err :is(button, a):focus-visible { border-color:var(--ink); outline:none }
+  #card .err :is(button, a):active { transform:scale(0.97) }
+  #card .err [hidden] { display:none }
+  #card .err a { display:inline-flex; align-items:center; text-decoration:none }
+  @media (pointer:coarse) { #card .err :is(button, a) { min-height:48px } }
+  #card .err :is(button, a).primary { border-color:var(--warn) }
+  @media (max-height: 460px) {
+    #card[data-state="error"] { padding:12px 14px }
+    #card .err { gap:8px }
+    #card .err h2 { font-size:19px }
+    #card .err p { font-size:14px; line-height:1.35 }
+  }
   /* Toast: game-styled one-liners for shell hooks (rnShell.toast), e.g. Quick Resume. */
   #toast { position:fixed; left:50%; bottom:48px; z-index:45; transform:translate(-50%, 8px); opacity:0; pointer-events:none;
            padding:10px 22px; background:rgba(0,0,0,.72); border-top:1px solid var(--line); border-bottom:1px solid var(--line);
@@ -156,7 +166,16 @@
   #logDrawer { position:fixed; left:0; right:0; bottom:24px; height:28vh; background:rgba(9,10,13,.95); border-top:1px solid #262930; display:none; -webkit-user-select:text; user-select:text }
   #logDrawer.open { display:block }
   #log { margin:0; height:100%; padding:8px 10px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; color:#c9d1d9; font:11px/1.4 var(--mono) }
-  body.nohud #bar, body.nohud #logDrawer, body.nohud #helpPopover { display:none }
+  #onlinePill { position:fixed; top:calc(10px + env(safe-area-inset-top)); right:calc(12px + env(safe-area-inset-right)); z-index:42; pointer-events:none;
+                display:inline-flex; align-items:center; gap:5px;
+                padding:2px 7px; border-radius:999px; background:rgba(0,0,0,.18); border:1px solid rgba(236,227,208,.09);
+                color:rgba(236,227,208,.42); font:10px/1.2 var(--mono); letter-spacing:.04em; font-variant-numeric:tabular-nums;
+                opacity:0; transition:opacity 320ms ease-out }
+  #onlinePill.on { opacity:1 }
+  .ffwd #onlinePill { opacity:0 }
+  #card[data-state="error"] ~ #onlinePill { display:none }
+  #onlinePill .dot { width:5px; height:5px; border-radius:50%; flex:none; background:rgba(126,231,135,.58); box-shadow:0 0 4px rgba(126,231,135,.28) }
+  body.nohud #bar, body.nohud #logDrawer, body.nohud #helpPopover, body.nohud #onlinePill { display:none }
 
   /* Save States drawer (F6): Mafia II serif/cream aesthetic, whole-machine OPFS snapshots + live WebGPU thumbnails. */
   #snapDrawer { position:fixed; inset:0; z-index:45; display:none; place-items:center; padding:24px; background:rgba(0,0,0,.78);
@@ -193,8 +212,8 @@
   .snapActions button.del { flex:0 0 auto; padding:6px 9px; color:var(--ink-3) }
 
   @media (prefers-reduced-motion: reduce) {
-    #card, #card .err button, #toast, canvas, #screen, #worldLoad, main::after, main::before { transition:none }
-    #card .err button:active { transform:none }
+    #card, #card .err :is(button, a), #toast, canvas, #screen, #worldLoad, #onlinePill, main::after, main::before { transition:none }
+    #card .err :is(button, a):active { transform:none }
     #card .boot .disc, #worldLoad .spin { animation:none }
     #screen.settle-fade { animation:none }
     #tele, #tele .fill { transition:none }
@@ -204,15 +223,18 @@
   <canvas id="screen" tabindex="0" width="1280" height="720" aria-label="Mafia II"></canvas>
 </main>
 <div id="card" data-state="loading" role="dialog" aria-modal="true" aria-label="Mafia II" tabindex="-1">
-  <div class="boot box16" aria-hidden="true"><img class="sky" src="/ui/skyline.png" alt=""><img class="vig" src="/ui/vignette.png" alt=""><img class="grad" src="/ui/gradient.png" alt=""><canvas class="quote"></canvas><img class="disc" src="/ui/disc.png" alt=""><img class="word" src="/ui/loading.png" alt=""></div>
+  <div class="boot box16" aria-hidden="true"><img class="sky" data-src="/ui/skyline.png" alt=""><img class="vig" data-src="/ui/vignette.png" alt=""><img class="grad" data-src="/ui/gradient.png" alt=""><canvas class="quote"></canvas><img class="disc" data-src="/ui/disc.png" alt=""><img class="word" data-src="/ui/loading.png" alt=""></div>
   <div class="stack">
     <div class="err" role="alert">
       <h2 id="errTitle">Mafia II stopped</h2>
       <p id="errBody">Something went wrong while running the game.</p>
+      <p id="errTip" hidden></p>
       <span class="code" id="errCode"></span>
       <div class="row">
         <button class="primary" id="errReload" type="button">Restart</button>
         <button id="errQuickLoad" type="button" hidden>Quick Load (F9)</button>
+        <a class="primary" id="errOut" hidden>Open in Chrome</a>
+        <button id="errPc" type="button" hidden>Send to my computer</button>
         <button id="errReport" type="button">Save error report</button>
       </div>
     </div>
@@ -220,6 +242,7 @@
 </div>
 <div id="tele" class="box16" aria-hidden="true"><canvas></canvas><div class="track"><div class="fill"></div></div></div>
 <div id="worldLoad" aria-live="polite" aria-hidden="true"><span class="spin" aria-hidden="true"></span><span class="wlText">Preparing world · compiling shaders</span></div>
+<div id="onlinePill" aria-hidden="true"><span class="dot"></span><span id="onlineN"></span></div>
 <div id="toast" role="status" aria-live="polite"></div>
 <footer id="bar">
   <span class="tag">Mafia <b>II</b></span>
@@ -259,7 +282,7 @@
     <option value="fxaa">AA FXAA</option>
     <option value="0">AA Off</option>
   </select>
-  <select id="presentSel" title="WebGPU presentation pacing (default: JIT paced)">
+  <select id="presentSel" title="WebGPU presentation pacing (default: one frame per refresh; the light preset: Auto Paced)">
     <option value="jit">JIT Paced</option>
     <option value="paced">Auto Paced</option>
     <option value="paced120">120 Hz Paced</option>
@@ -283,7 +306,7 @@
     <dt>F10 / diag</dt><dd>Download diagnostic telemetry JSON</dd>
     <dt>F11</dt><dd>Toggle fullscreen</dd>
     <dt>F4 / pad</dt><dd>Controller remap (press any pad button first; close Steam Input on Windows if captured)</dd>
-    <dt>Defaults</dt><dd>RN_GPU_QUEUED, RN_PHYSX_GPU=1, gpupace=jit; ?env= / ?gpupace=off / ?physxgpu=0 override</dd>
+    <dt>Defaults</dt><dd>RN_GPU_QUEUED, RN_PHYSX_GPU=1, gpupresent=raf (light preset: paced); ?env= / ?gpupresent= / ?physxgpu=0 override</dd>
   </dl>
 </div>
 <div id="snapDrawer" role="dialog" aria-modal="true" aria-label="Save States">
@@ -301,21 +324,38 @@
 </div>
 <div id="logDrawer"><pre id="log" tabindex="0"></pre></div>
 <noscript><div style="position:fixed;inset:0;z-index:99;display:grid;place-items:center;padding:24px;background:#000;color:#ece3d0;font:16px/1.6 Georgia,serif;text-align:center"><div style="max-width:560px"><h1 style="margin:0 0 12px;font-size:26px">Mafia II in the Browser</h1><p>Original 2010 PC release statically recompiled from 10 x86 PE binaries (130,476 functions) to WebAssembly and WebGPU by <a href="https://angelmiranda.dev/" style="color:#ece3d0">Angel Miranda (Caliko06)</a>, no emulator. Enable JavaScript and WebGPU in a desktop browser to play.</p><p><a href="/how-it-works/" style="color:#ece3d0">How it works</a> · <a href="/faq/" style="color:#ece3d0">FAQ</a> · <a href="https://angelmiranda.dev/updates/mafia-2-in-the-browser/" style="color:#ece3d0">Engineering writeup</a> · <a href="/llms.txt" style="color:#ece3d0">llms.txt</a></p></div></div></noscript>
+<script>
+(() => {
+  const simd = (() => { try { return typeof WebAssembly !== 'undefined' && typeof WebAssembly.validate === 'function' && WebAssembly.validate(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,123,3,2,1,0,10,8,1,6,0,65,0,253,15,11])); } catch { return false; } })();
+  const hasGfx = Boolean(navigator.gpu) || typeof WebGL2RenderingContext !== 'undefined';
+  const ok = Boolean(globalThis.isSecureContext) && hasGfx && Boolean(globalThis.crossOriginIsolated) && typeof SharedArrayBuffer !== 'undefined' && simd && !(/Windows/.test(navigator.userAgent) && /WOW64/.test(navigator.userAgent));
+  if (!ok) { window.__rnEarlyGate = 1; return; }
+  for (const i of document.querySelectorAll('#card .boot img[data-src]')) i.src = i.dataset.src;
+  // Probe GPU adapter & 32-bit client hints now, in parallel with script downloads, so valid players pay 0 ms at boot.js.
+  const sp = new URLSearchParams(location.search);
+  const forceGl = sp.get('gpu') === 'webgl2' || sp.get('webgl') === '1';
+  const ask = async o => { try { return await navigator.gpu.requestAdapter(o); } catch { return null; } };
+  const gc = sp.get('gpucompat') === '1';
+  window.__rnAdapterP = (forceGl || !navigator.gpu)
+    ? Promise.resolve(null)
+    : (async () => (gc && await ask({ featureLevel: 'compatibility' })) || await ask({ powerPreference: 'high-performance' }) || await ask() || await ask({ featureLevel: 'compatibility' }))();
+  window.__rnBitsP = /Windows/.test(navigator.userAgent) ? (navigator.userAgentData?.getHighEntropyValues?.(['bitness', 'wow64']).catch(() => null) || Promise.resolve(null)) : Promise.resolve(null);
+  const list = window.__rnScripts = ['feedback.js','smaa_ace.js','bc2etc_gpu.js','gpu.js','gpu_worker.js','physx_gpu_worker.js','gamepad_db.js','gamepad_ui.js','input.js','audio.js','byo.js','io.js','opfs_io.js','epoch.js','snap.js','cheats.js','native_cheats.js','skip.js','boot.js'];
+  for (const src of list) { const l = document.createElement('link'); l.rel = 'preload'; l.as = 'script'; l.href = src; document.head.append(l); }
+})();
+</script>
+<script src="release.js"></script>
 <script src="rum.js"></script>
-<script src="feedback.js"></script>
-<script src="smaa_ace.js"></script>
-<script src="gpu.js"></script>
-<script src="gpu_worker.js"></script>
-<script src="physx_gpu_worker.js"></script>
-<script src="gamepad_db.js"></script>
-<script src="gamepad_ui.js"></script>
-<script src="input.js"></script>
-<script src="audio.js"></script>
-<script src="byo.js"></script>
-<script src="io.js"></script>
-<script src="opfs_io.js"></script>
-<script src="snap.js"></script>
-<script src="cheats.js"></script>
-<script src="native_cheats.js"></script>
-<script src="boot.js"></script>
+<script src="crash.js"></script>
+<script src="presence.js" defer></script>
+<script>
+(() => {
+  if (window.__rnEarlyGate) {
+    const need = window.rnCrash?.syncNeed?.();
+    if (need) { window.rnCrash.show(need); return; }
+  }
+  const list = window.__rnScripts || ['feedback.js','smaa_ace.js','bc2etc_gpu.js','gpu.js','gpu_worker.js','physx_gpu_worker.js','gamepad_db.js','gamepad_ui.js','input.js','audio.js','byo.js','io.js','opfs_io.js','epoch.js','snap.js','cheats.js','native_cheats.js','skip.js','boot.js'];
+  for (const src of list) { const s = document.createElement('script'); s.src = src; s.async = false; document.body.append(s); }
+})();
+</script>
 </html>
