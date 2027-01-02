@@ -392,7 +392,16 @@ const PRESETS = {
   quality: { res: '1080p', aa: 'smaa', af: '16', env: {} },
   perf: { res: '720p', aa: '0', af: '4', fps: '30', env: { RN_PARK: '1', RN_FILECACHE_MB: '24', RN_DROP_MIP0: '1', RN_APEX_DEFAULT: '0', RN_PHYSX_GPU: '0', RN_CUBEMAP_DIV: '1' } },
 };
-let presetName = qs.get('preset') === 'perf' ? 'perf' : 'quality', preset = PRESETS[presetName];
+// A machine with <=4 cores or <=4 GB RAM is treated as low-end: it starts on the lighter 'perf' preset so the first
+// minutes of play are not fighting a 1080p/SMAA/16x-AF budget it cannot sustain. An explicit ?preset= always wins, and
+// the choice is remembered so a relaunch does not have to re-probe the device.
+const isLowEnd = (navigator.hardwareConcurrency ?? 4) <= 4 || (navigator.deviceMemory ?? 8) <= 4;
+let storedPreset = null;
+try { storedPreset = localStorage.getItem('rn_preset'); } catch {}
+let presetName = qs.get('preset') === 'perf' ? 'perf'
+  : (qs.get('preset') === 'quality' ? 'quality'
+    : (storedPreset === 'perf' ? 'perf' : (storedPreset === 'quality' ? 'quality' : (isLowEnd ? 'perf' : 'quality'))));
+let preset = PRESETS[presetName];
 const knob = k => qs.get(k) ?? preset[k];
 if (presetSel) {
   presetSel.value = presetName === 'perf' ? 'perf' : '';
@@ -400,6 +409,7 @@ if (presetSel) {
     const next = new URL(location.href);
     for (const k of ['preset', 'res', 'aa', 'af', 'fps']) next.searchParams.delete(k);
     if (presetSel.value) next.searchParams.set('preset', presetSel.value);
+    try { localStorage.setItem('rn_preset', presetSel.value || 'quality'); } catch {}
     location.href = next.toString();
   });
 }
